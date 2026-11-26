@@ -20,11 +20,6 @@ import {
   pingRouter,
   stubGoogleCerts,
 } from "./google-id-token-fixtures.ts";
-import {
-  IDENTITY_AUDIENCE,
-  IDENTITY_JWKS,
-  signIdentityToken,
-} from "./p0-identity-token-fixtures.ts";
 
 const { info, warn } = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn() }));
 
@@ -419,31 +414,26 @@ describe("runHttpConnector with an unknown CONNECTOR_AUTH", () => {
 describe("runHttpConnector with CONNECTOR_AUTH=trusted-proxy", () => {
   beforeEach(() => {
     vi.stubEnv("CONNECTOR_AUTH", "trusted-proxy");
-    vi.stubEnv("INVOKER_SA_EMAIL", undefined);
-    vi.stubEnv("CONNECTOR_AUDIENCE", IDENTITY_AUDIENCE);
-    vi.stubEnv("CONNECTOR_IDENTITY_JWKS", IDENTITY_JWKS);
   });
 
+  /** A valid Google ID token for the invoker and the configured audience. */
+  const validToken = () => mintToken({ aud: AUDIENCE, email: INVOKER });
+
   describe("at startup", () => {
-    it.each([
-      [undefined, /Connector audience is not set/],
-      ["", /Connector audience is set but empty/],
-      [`${IDENTITY_AUDIENCE}\n`, /leading or trailing whitespace/],
-    ])(
-      "throws without serving when CONNECTOR_AUDIENCE is %j",
-      (value, message) => {
-        vi.stubEnv("CONNECTOR_AUDIENCE", value);
-
-        expect(() => runHttpConnector("test", emptyRouter)).toThrow(message);
-        expect(runExpressApp).not.toHaveBeenCalled();
-      }
-    );
-
-    it("throws without serving when CONNECTOR_IDENTITY_JWKS is invalid", () => {
-      vi.stubEnv("CONNECTOR_IDENTITY_JWKS", "not json");
+    it("throws without serving when INVOKER_SA_EMAIL is unset", () => {
+      vi.stubEnv("INVOKER_SA_EMAIL", undefined);
 
       expect(() => runHttpConnector("test", emptyRouter)).toThrow(
-        /CONNECTOR_IDENTITY_JWKS is not JSON/
+        /Invoker service account email is not set or present/
+      );
+      expect(runExpressApp).not.toHaveBeenCalled();
+    });
+
+    it("throws without serving when CONNECTOR_AUDIENCE is unset", () => {
+      vi.stubEnv("CONNECTOR_AUDIENCE", undefined);
+
+      expect(() => runHttpConnector("test", emptyRouter)).toThrow(
+        /Connector audience is not set/
       );
       expect(runExpressApp).not.toHaveBeenCalled();
     });
@@ -458,14 +448,10 @@ describe("runHttpConnector with CONNECTOR_AUTH=trusted-proxy", () => {
       expect(info).not.toHaveBeenCalled();
     });
 
-    it("listens on 127.0.0.1 by default and logs the mode, address and key IDs", () => {
+    it("listens on 127.0.0.1 by default and logs the mode and address", () => {
       expect(startPing().host).toBe("127.0.0.1");
       expect(info).toHaveBeenCalledWith(
-        {
-          authMode: "trusted-proxy",
-          bindAddress: "127.0.0.1",
-          identityKeyIds: ["key-a", "key-b"],
-        },
+        { authMode: "trusted-proxy", bindAddress: "127.0.0.1" },
         expect.stringContaining('not at "localhost"')
       );
       expect(warn).not.toHaveBeenCalled();
@@ -499,9 +485,9 @@ describe("runHttpConnector with CONNECTOR_AUTH=trusted-proxy", () => {
       return fetchPing(routes, middlewares, headers);
     };
 
-    it("serves a valid identity token in X-P0-Authorization", async () => {
+    it("serves a valid Google ID token in X-P0-Authorization", async () => {
       await expect(
-        ping({ "X-P0-Authorization": `Bearer ${signIdentityToken()}` })
+        ping({ "X-P0-Authorization": `Bearer ${validToken()}` })
       ).resolves.toEqual({ status: 200, body: { result: { data: "pong" } } });
     });
 
@@ -509,7 +495,7 @@ describe("runHttpConnector with CONNECTOR_AUTH=trusted-proxy", () => {
       await expect(
         ping({
           Authorization: "Bearer proxy-credential",
-          "X-P0-Authorization": `Bearer ${signIdentityToken()}`,
+          "X-P0-Authorization": `Bearer ${validToken()}`,
         })
       ).resolves.toMatchObject({ status: 200 });
     });
@@ -518,26 +504,36 @@ describe("runHttpConnector with CONNECTOR_AUTH=trusted-proxy", () => {
       ["no header", {}, /No x-p0-authorization header/],
       [
         "the token only in Authorization",
-        { Authorization: `Bearer ${signIdentityToken()}` },
+        { Authorization: `Bearer ${validToken()}` },
         /No x-p0-authorization header/,
       ],
       [
         "a value that is not a bearer token",
-        { "X-P0-Authorization": `Basic ${signIdentityToken()}` },
+        { "X-P0-Authorization": `Basic ${validToken()}` },
         /not a bearer token/,
       ],
       [
         "a token for another audience",
         {
-          "X-P0-Authorization": `Bearer ${signIdentityToken({ aud: AUDIENCE })}`,
+          "X-P0-Authorization": `Bearer ${mintToken({ aud: OTHER_AUDIENCE, email: INVOKER })}`,
         },
-        /wrong aud/,
+        /Google ID token refused: wrong aud/,
+      ],
+      [
+        "a token for another service account",
+        {
+          "X-P0-Authorization": `Bearer ${mintToken({
+            aud: AUDIENCE,
+            email: "someone-else@p0-prod.iam.gserviceaccount.com",
+          })}`,
+        },
+        /Google ID token refused: wrong email/,
       ],
       [
         "two X-P0-Authorization headers",
         [
-          ["X-P0-Authorization", `Bearer ${signIdentityToken()}`],
-          ["X-P0-Authorization", `Bearer ${signIdentityToken()}`],
+          ["X-P0-Authorization", `Bearer ${validToken()}`],
+          ["X-P0-Authorization", `Bearer ${validToken()}`],
         ],
         /not a bearer token/,
       ],

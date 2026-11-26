@@ -5,10 +5,6 @@ import { isIP, isIPv4 } from "node:net";
 import type { TokenVerifier } from "../http/middlewares/bearer.ts";
 import { createLogger } from "../logger.ts";
 import { newGoogleIdTokenVerifier } from "./google-id-token-connector.ts";
-import {
-  identityKeysFromJwks,
-  newP0IdentityTokenVerifier,
-} from "./p0-identity-token.ts";
 import { serveTrpcConnector } from "./trpc-server.ts";
 
 const logger = createLogger();
@@ -73,15 +69,10 @@ const authModes = {
     host: bindAddress,
   }),
   "trusted-proxy": (bindAddress = "127.0.0.1"): AuthOptions => {
-    const audience = connectorAudienceFromEnv();
-    const keys = identityKeysFromJwks(process.env.CONNECTOR_IDENTITY_JWKS);
+    const verify = newGoogleIdTokenVerifier(connectorAudienceFromEnv());
     logger.info(
-      {
-        authMode: "trusted-proxy",
-        bindAddress,
-        identityKeyIds: [...keys.keys()],
-      },
-      `Auth mode is trusted-proxy: requests need P0's identity token in X-P0-Authorization. Listening on ${bindAddress}; point the proxy at this address, not at "localhost".`
+      { authMode: "trusted-proxy", bindAddress },
+      `Auth mode is trusted-proxy: requests need P0's Google ID token in X-P0-Authorization. Listening on ${bindAddress}; point the proxy at this address, not at "localhost".`
     );
     if (!isLoopback(bindAddress)) {
       logger.warn(
@@ -90,7 +81,7 @@ const authModes = {
       );
     }
     return {
-      verify: newP0IdentityTokenVerifier({ audience, keys }),
+      verify,
       tokenHeader: "x-p0-authorization",
       host: bindAddress,
     };
@@ -124,9 +115,9 @@ const authOptionsFromEnv = (): AuthOptions => {
  * service checks the audience, so the runner always does.
  *
  * With `CONNECTOR_AUTH=trusted-proxy`, for a connector behind a proxy that
- * authenticates P0 itself, requests must instead carry P0's identity token in
- * `X-P0-Authorization`, verified against `$CONNECTOR_IDENTITY_JWKS`. The
- * connector SDK README describes both modes and their variables.
+ * authenticates P0 itself, the same Google ID token is read from
+ * `X-P0-Authorization` instead, and `Authorization` is ignored. The connector
+ * SDK README describes both modes and their variables.
  *
  * Throws before binding a port if `CONNECTOR_AUTH` or `CONNECTOR_BIND_ADDRESS`
  * is invalid, or if a variable the mode needs is missing or invalid.
