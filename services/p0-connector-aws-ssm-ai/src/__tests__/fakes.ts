@@ -108,7 +108,7 @@ export const fakeInstance = () => {
   /** Marker to the key line's user and public key. */
   const keys = new Map<
     string,
-    { user: string; publicKey: string; runAs?: string }
+    { user: string; publicKey: string; runAs?: string; command?: string }
   >();
   /** Marker to the sudoers entry's user and run-as users. */
   const sudo = new Map<string, { user: string; runAs: string[] }>();
@@ -152,10 +152,19 @@ export const fakeInstance = () => {
       case "ensure-key":
         keys.set(marker, { user, publicKey: value, runAs: rest[0] });
         return ok(state.hostKeys.map((key) => `${HOST_KEY_PREFIX}${key}`));
+      case "ensure-command-key":
+        keys.set(marker, {
+          user,
+          publicKey: value,
+          command: Buffer.from(rest[0] ?? "", "base64").toString("utf8"),
+          runAs: rest[1],
+        });
+        return ok(state.hostKeys.map((key) => `${HOST_KEY_PREFIX}${key}`));
       case "set-run-as":
         if (value) sudo.set(marker, { user, runAs: [value, ...rest] });
         else sudo.delete(marker);
         return ok([]);
+      case "remove-command-user":
       case "remove-key":
         keys.delete(marker);
         sudo.delete(marker);

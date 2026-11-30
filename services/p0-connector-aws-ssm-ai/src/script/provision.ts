@@ -46,6 +46,52 @@ const RUN_AS_SOURCE = "^[a-z_][a-z0-9_-]{0,31}$";
 
 export const RUN_AS_PATTERN = new RegExp(RUN_AS_SOURCE);
 
+/**
+ * A command grant's own Linux user: at most 15 characters of the agent's
+ * user, then `-c`, 12 hex digits of the marker and `-ai`. It is also a name
+ * in the agent's namespace, and fits Linux's 32.
+ */
+const COMMAND_USER_SOURCE = "^[a-z][a-z0-9_-]{0,14}-c[0-9a-f]{12}-ai$";
+
+export const COMMAND_USER_PATTERN = new RegExp(COMMAND_USER_SOURCE);
+
+/**
+ * The seconds an approved command may run, the gateway's limit for one
+ * call. The gateway's own time limit rides in the command the agent sends,
+ * which a command key never runs.
+ */
+const COMMAND_TIME_LIMIT_SECONDS = 50;
+
+/** The most bytes of UTF-8 an approved command can take. */
+export const COMMAND_MAX_BYTES = 4096;
+
+/**
+ * An approved command as the script takes it: its UTF-8 in base64, which
+ * can't hold a quote, a `$` or a line break, so it can't break out of the
+ * key line or the shell. bash can't count repeats that high, so the script
+ * checks the length on its own.
+ */
+const ENCODED_COMMAND_SOURCE = "^[A-Za-z0-9+/]+={0,2}$";
+const ENCODED_COMMAND_MAX_LENGTH = Math.ceil(COMMAND_MAX_BYTES / 3) * 4;
+
+const ENCODED_COMMAND_PATTERN = new RegExp(ENCODED_COMMAND_SOURCE);
+
+/**
+ * Whether the connector can pin a key to this command so that it runs
+ * byte for byte as approved: 1 to 4096 bytes of UTF-8, with no NUL, which
+ * no shell argument can hold. A string with half a surrogate pair has no
+ * UTF-8 of its own, so it doesn't survive the trip back.
+ */
+export const isPinnableCommand = (command: string) => {
+  const bytes = Buffer.from(command, "utf8");
+  return (
+    bytes.length > 0 &&
+    bytes.length <= COMMAND_MAX_BYTES &&
+    !command.includes("\0") &&
+    bytes.toString("utf8") === command
+  );
+};
+
 /** The script prints each of the instance's SSH host public keys after this. */
 export const HOST_KEY_PREFIX = "p0-ssh-ai-host-key: ";
 
@@ -138,8 +184,10 @@ const BODY = String.raw`# P0 SSH (AI): prepares a Linux user for an agent. It ta
 # can run it.
 #
 #   ensure-key <user> <marker> <public key> [<run-as user>]
+#   ensure-command-key <command user> <marker> <public key> <command> [<run-as user>]
 #   set-run-as <user> <marker> [<run-as user>...]
 #   remove-key <user> <marker>
+#   remove-command-user <command user> <marker>
 #
 # A marker names one holder group. An action only touches what carries its
 # own marker, and running it again changes nothing.
@@ -159,6 +207,8 @@ SUDOERS_MAIN='/etc/sudoers'
 SUDOERS_INCLUDE='#include sudoers-p0'
 LOCK_DIR='/run/p0'
 LOCK_FILE='/run/p0/p0-operations.lock'
+# Where a command user's home goes. Root owns it.
+COMMAND_HOME_BASE='/home'
 MIN_ID=65536
 MAX_ID=90000
 # SSM's execution timeout kills the script at 30 seconds, but only the
@@ -174,6 +224,8 @@ LOCK_WAIT_SECONDS=10
 KEY_EDIT_SECONDS=5
 # The sudoers draft while one exists, so the exit trap can remove it.
 sudoers_draft=''
+# The same for a command user's authorized_keys.
+keys_draft=''
 
 # Each kind of failure has its own exit code, so the connector can tell
 # P0's own bug from the instance's state and from a run a retry can fix. A
@@ -208,6 +260,9 @@ report() {
   # A run that stops partway leaves no draft in /etc.
   if [ -n "$sudoers_draft" ]; then
     rm -f "$sudoers_draft"
+  fi
+  if [ -n "$keys_draft" ]; then
+    rm -f "$keys_draft"
   fi
   if [ "$code" -eq 0 ]; then
     echo '${RESULT_LINES.ok}' >&3
@@ -658,6 +713,151 @@ remove_key() {
   fi
 }
 
+# Whether a directory is a real one, not a link, that root owns and no
+# other user can write in.
+is_root_dir() {
+  local owner mode
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  read -r owner mode <<<"$(stat -c '%u %a' "$1")"
+  [ "$owner" = 0 ] && [ "$((8#$mode & 8#22))" -eq 0 ]
+}
+
+# Makes one of the command user's directories, or takes over the one there
+# when root owns it, so that root owns it and the user can only read it.
+ensure_command_dir() {
+  local dir="$1" gid="$2"
+  if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    mkdir -m 0750 "$dir" ||
+      fail_instance "could not make the home directory of the command's Linux user"
+  fi
+  is_root_dir "$dir" ||
+    fail_instance "the home directory of the command's Linux user is not root's alone. Delete that user and its home directory on the instance, then try again"
+  chown "0:$gid" "$dir" && chmod 0750 "$dir" ||
+    fail_instance "could not set the owner of the home directory of the command's Linux user"
+}
+
+# A command grant's Linux user is one of its own, for its one holder group.
+# Root owns its home and everything in it, so nothing the agent wrote can
+# run before the approved command: not a ~/.bashrc, not a key line of its
+# own. And no other grant's sudo entry names it.
+ensure_command_user() {
+  local user="$1" home="$COMMAND_HOME_BASE/$1" tool new_id uid gid passwd_home
+  # Root writes in the home, so no other user may swap what is in it.
+  # Checked before the script changes any account.
+  is_root_dir "$(readlink -f "$COMMAND_HOME_BASE")" ||
+    fail_instance "$COMMAND_HOME_BASE is not root's alone"
+  if ! id -u "$user" >/dev/null 2>&1; then
+    for tool in groupadd groupdel useradd; do
+      command -v "$tool" >/dev/null 2>&1 || fail_instance "$tool is not installed"
+    done
+    new_id="$(next_free_id)"
+    ensure_group "$user" "$new_id"
+    # -M: the script makes the home itself, with nothing from /etc/skel.
+    run_account_command useradd -M -d "$home" -u "$new_id" -g "$new_id" -s /bin/bash "$user" ||
+      fail_instance "could not create the command's Linux user"
+  fi
+  IFS=: read -r _ _ uid gid _ passwd_home _ <<<"$(getent passwd "$user")"
+  # As for the agent's user: a user outside the range is someone else's.
+  # Its group may read the key line, so the group must be P0's too.
+  [ "$uid" -ge "$MIN_ID" ] && [ "$uid" -le "$MAX_ID" ] &&
+    [ "$gid" -ge "$MIN_ID" ] && [ "$gid" -le "$MAX_ID" ] ||
+    fail_instance "the command's Linux user name belongs to an account outside P0's user ids. Rename that account on the instance"
+  [ "$passwd_home" = "$home" ] ||
+    fail_instance "the command's Linux user has a home directory that P0 didn't give it. Delete that user on the instance, then try again"
+  ensure_command_dir "$home" "$gid"
+  ensure_command_dir "$home/.ssh" "$gid"
+}
+
+# The options before the key on a command grant's key line. sshd runs only
+# this, whatever command the agent sends, so $SSH_ORIGINAL_COMMAND goes
+# unread. The approved command sits in the line as base64, which holds no
+# character that sshd or the shell reads, and the last shell decodes it.
+# $(...) drops a command's trailing line breaks, so the decoder adds a dot
+# and the shell takes it off again: \044 is printf's $. The -- keeps bash
+# from reading a command that starts with - or + as its own options. The
+# command reads nothing the agent sends on stdin. It gets the same time limit as a session's, which rides in the
+# command the agent sends. With a run-as user sudo switches to it, and with
+# none the wrapper runs as the command user. Unlike a session's, the shell
+# is no login shell: the run-as user's profile could hold what the agent
+# wrote, as its own user's does, and nothing may run before the command.
+command_options() {
+  local run_as="$1" wrapper
+  wrapper="$(printf '\047cd && c=\\"$(printf %%s \\"$1\\" | base64 -d && echo .)\\" && exec timeout -k 2 ${COMMAND_TIME_LIMIT_SECONDS} /bin/bash -c -- \\"\044{c%%.}\\" </dev/null\047 p0-ssh-ai \\"%s\\"' "$2")"
+  if [ -n "$run_as" ]; then
+    printf 'restrict,command="exec sudo -n -u %s -H -- /bin/bash -c %s"' "$run_as" "$wrapper"
+  else
+    printf 'restrict,command="exec /bin/bash -c %s"' "$wrapper"
+  fi
+}
+
+# Root writes the line, as the only one in the file, so a second try
+# replaces the first.
+ensure_command_key() {
+  local user="$1" tag="$TAG_PREFIX$2" key="$3" command="$4" run_as="$5" keys dir
+  # Read before the script changes any account, sudoers file or home: a
+  # grant is no use without the host keys.
+  keys="$(host_keys)"
+  if [ -n "$run_as" ]; then
+    command -v sudo >/dev/null 2>&1 || fail_instance 'sudo is not installed'
+    check_run_as "$run_as"
+  fi
+  command -v base64 >/dev/null 2>&1 || fail_instance 'base64 is not installed'
+  ensure_command_user "$user"
+  dir="$COMMAND_HOME_BASE/$user/.ssh"
+  keys_draft="$dir/authorized_keys.p0-ssh-ai.tmp"
+  printf '%s %s %s\n' "$(command_options "$run_as" "$command")" "$key" "$tag" >"$keys_draft" &&
+    chown "0:$(id -g "$user")" "$keys_draft" && chmod 0640 "$keys_draft" &&
+    mv -f "$keys_draft" "$dir/authorized_keys" ||
+    fail_instance "could not write authorized_keys for the command's Linux user"
+  keys_draft=''
+  printf '%s\n' "$keys"
+}
+
+# Ends every process of the command user's. kill -1 reaches every process
+# its sender may signal but the sender itself, so it runs as that user. A
+# command that runs as a run-as user ends at its own time limit.
+stop_processes() {
+  run_with_timeout "$KEY_EDIT_SECONDS" "stopping the processes of the command's Linux user" \
+    setpriv --reuid="$1" --regid="$2" --clear-groups "$BASH" --noprofile --norc -c 'kill -KILL -1' ||
+    true
+}
+
+# Takes away the command user's sudo entry, key line, processes, account,
+# group and home, in that order, so it can't sign in again while the rest
+# goes. Each step skips what is already gone, so a revoke can run again.
+remove_command_user() {
+  local user="$1" marker="$2" home="$COMMAND_HOME_BASE/$1" uid gid tries=0
+  edit_sudoers remove "$marker"
+  if uid="$(id -u "$user" 2>/dev/null)"; then
+    [ "$uid" -ge "$MIN_ID" ] && [ "$uid" -le "$MAX_ID" ] ||
+      fail_instance "the command's Linux user name belongs to an account outside P0's user ids. Rename that account on the instance"
+    # An agent's own user can have a command user's name. Only a user with
+    # the home P0 gives a command user, which root owns, is one.
+    [ "$(getent passwd "$user" | cut -d: -f6)" = "$home" ] && is_root_dir "$home" ||
+      fail_instance "the command's Linux user has a home directory that P0 didn't give it, so P0 left it. Delete that user on the instance, then try again"
+    gid="$(id -g "$user")"
+    if is_root_dir "$home/.ssh"; then
+      rm -f "$home/.ssh/authorized_keys"
+    fi
+    # userdel refuses a user with a process left, and a process can start
+    # until the key line is gone. A killed process keeps the user's id until
+    # its parent reaps it, so each try waits a second first.
+    until stop_processes "$uid" "$gid" && sleep 1 && run_account_command userdel "$user"; do
+      tries=$((tries + 1))
+      [ "$tries" -lt 3 ] || fail_try_again "could not delete the command's Linux user"
+    done
+  fi
+  gid="$(getent group "$user" | cut -d: -f3 || true)"
+  if [ -n "$gid" ] && [ "$gid" -ge "$MIN_ID" ] && [ "$gid" -le "$MAX_ID" ]; then
+    run_account_command groupdel "$user" ||
+      fail_instance "could not delete the group of the command's Linux user"
+  fi
+  if is_root_dir "$home"; then
+    rm -rf -- "$home" ||
+      fail_instance "could not delete the home directory of the command's Linux user"
+  fi
+}
+
 # The SSH integration's lock, so the two scripts never rewrite the sudoers
 # file at once.
 take_lock() {
@@ -677,7 +877,7 @@ take_lock() {
 
 main() {
   [ "$#" -ge 3 ] || fail 'expected an action, a user and a marker'
-  local action="$1" user="$2" marker="$3" run_as='' target
+  local action="$1" user="$2" marker="$3" run_as='' command='' target
   check 'user name' '${USER_SOURCE}' "$user"
   check 'marker' '${MARKER_SOURCE}' "$marker"
   # What is left is the action's own arguments.
@@ -692,6 +892,19 @@ main() {
         run_as="$2"
       fi
       ;;
+    ensure-command-key)
+      [ "$#" -eq 2 ] || [ "$#" -eq 3 ] ||
+        fail 'ensure-command-key takes a command user, a marker, a public key, a command and at most one run-as user'
+      check 'command user name' '${COMMAND_USER_SOURCE}' "$user"
+      check 'public key' '${PUBLIC_KEY_SOURCE}' "$1"
+      check 'command' '${ENCODED_COMMAND_SOURCE}' "$2"
+      [ "$(printf %s "$2" | wc -c)" -le ${ENCODED_COMMAND_MAX_LENGTH} ] || fail 'invalid command'
+      command="$2"
+      if [ "$#" -eq 3 ]; then
+        check 'run-as user' '${RUN_AS_SOURCE}' "$3"
+        run_as="$3"
+      fi
+      ;;
     set-run-as)
       for target in "$@"; do
         check 'run-as user' '${RUN_AS_SOURCE}' "$target"
@@ -699,6 +912,10 @@ main() {
       ;;
     remove-key)
       [ "$#" -eq 0 ] || fail 'remove-key takes a user and a marker'
+      ;;
+    remove-command-user)
+      [ "$#" -eq 0 ] || fail 'remove-command-user takes a command user and a marker'
+      check 'command user name' '${COMMAND_USER_SOURCE}' "$user"
       ;;
     *)
       fail 'unknown action'
@@ -708,7 +925,10 @@ main() {
   # Without one of these a command exits 127, and its step's own reason
   # would point at the wrong fix.
   local tools='flock timeout'
-  [ "$action" = set-run-as ] || tools="$tools setpriv"
+  case "$action" in
+    ensure-key | remove-key | remove-command-user) tools="$tools setpriv" ;;
+  esac
+  [ "$action" != remove-command-user ] || tools="$tools userdel groupdel"
   for tool in $tools; do
     command -v "$tool" >/dev/null 2>&1 || fail_instance "$tool is not installed"
   done
@@ -720,8 +940,10 @@ main() {
 
   case "$action" in
     ensure-key) ensure_key "$user" "$marker" "$1" "$run_as" ;;
+    ensure-command-key) ensure_command_key "$user" "$marker" "$1" "$command" "$run_as" ;;
     set-run-as) set_run_as "$user" "$marker" "$@" ;;
     remove-key) remove_key "$user" "$marker" ;;
+    remove-command-user) remove_command_user "$user" "$marker" ;;
   esac
 }
 
@@ -735,6 +957,17 @@ main "$@"
 export const PROVISION_SCRIPT = `${SHEBANG}\n${BODY}`;
 
 export type ProvisionAction =
+  | {
+      action: "ensure-command-key";
+      /** The group's own command user, which the script makes. */
+      user: string;
+      marker: string;
+      publicKey: string;
+      /** The approved command, the only one the key line runs. */
+      command: string;
+      /** The user the command runs as. Absent runs it as `user` itself. */
+      runAs?: string;
+    }
   | {
       action: "ensure-key";
       user: string;
@@ -750,6 +983,7 @@ export type ProvisionAction =
       /** The users the entry lets `user` switch to. None removes it. */
       runAs: readonly string[];
     }
+  | { action: "remove-command-user"; user: string; marker: string }
   | { action: "remove-key"; user: string; marker: string };
 
 const invalid = (what: string) =>
@@ -776,6 +1010,19 @@ const toRunAsUsers = (runAs: readonly string[]) =>
     .sort()
     .map((each) => validateArgument("run-as user", RUN_AS_PATTERN, each));
 
+/** The approved command as the script takes it, in base64. */
+const toEncodedCommand = (command: string) => {
+  if (!isPinnableCommand(command)) throw invalid("command");
+  const encoded = Buffer.from(command, "utf8").toString("base64");
+  if (encoded.length > ENCODED_COMMAND_MAX_LENGTH) throw invalid("command");
+  return validateArgument("command", ENCODED_COMMAND_PATTERN, encoded);
+};
+
+const toRunAsArguments = (runAs: string | undefined) =>
+  runAs === undefined
+    ? []
+    : [validateArgument("run-as user", RUN_AS_PATTERN, runAs)];
+
 const toArguments = (input: ProvisionAction): string[] => {
   const common = [
     input.action,
@@ -787,12 +1034,21 @@ const toArguments = (input: ProvisionAction): string[] => {
       return [
         ...common,
         validateArgument("public key", PUBLIC_KEY_PATTERN, input.publicKey),
-        ...(input.runAs === undefined
-          ? []
-          : [validateArgument("run-as user", RUN_AS_PATTERN, input.runAs)]),
+        ...toRunAsArguments(input.runAs),
+      ];
+    case "ensure-command-key":
+      validateArgument("command user name", COMMAND_USER_PATTERN, input.user);
+      return [
+        ...common,
+        validateArgument("public key", PUBLIC_KEY_PATTERN, input.publicKey),
+        toEncodedCommand(input.command),
+        ...toRunAsArguments(input.runAs),
       ];
     case "set-run-as":
       return [...common, ...toRunAsUsers(input.runAs)];
+    case "remove-command-user":
+      validateArgument("command user name", COMMAND_USER_PATTERN, input.user);
+      return common;
     case "remove-key":
       return common;
     default:
@@ -803,16 +1059,17 @@ const toArguments = (input: ProvisionAction): string[] => {
 /**
  * What SSM keeps on the command for an action, so that a try P0 makes again
  * finds it. The group is the marker's, so a grant's and a revoke's commands
- * land in the order P0 sent them. Only `ensure-key` differs between tries,
- * by its new key, so it is the one action a try never takes over. A
- * `set-run-as` names its users by a hash, which fits SSM's comment and its
- * characters, so a try takes over only the command for the same users.
+ * land in the order P0 sent them. Only the two key actions differ between
+ * tries, by their new key, so a try never takes them over. A `set-run-as`
+ * names its users by a hash, which fits SSM's comment and its characters,
+ * so a try takes over only the command for the same users.
  */
 export const commandTagFor = (input: ProvisionAction): CommandTag => {
   const group = `p0-ssh-ai:${validateArgument("holder group id", MARKER_PATTERN, input.marker)}`;
   switch (input.action) {
     case "ensure-key":
-      return { group, action: "ensure-key", reusable: false };
+    case "ensure-command-key":
+      return { group, action: input.action, reusable: false };
     case "set-run-as": {
       const users = toRunAsUsers(input.runAs);
       const hash = createHash("sha256")
@@ -825,8 +1082,9 @@ export const commandTagFor = (input: ProvisionAction): CommandTag => {
         reusable: true,
       };
     }
+    case "remove-command-user":
     case "remove-key":
-      return { group, action: "remove-key", reusable: true };
+      return { group, action: input.action, reusable: true };
     default:
       throw throwAssertNever(input);
   }

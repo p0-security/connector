@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 
 import { EXECUTION_TIMEOUT_SECONDS, commentOf } from "../../ssm/run-script.ts";
 import {
+  COMMAND_MAX_BYTES,
+  COMMAND_USER_PATTERN,
   HOST_KEY_PREFIX,
   MARKER_PATTERN,
   PROVISION_SCRIPT,
@@ -15,6 +17,7 @@ import {
   buildProvisionScript,
   commandTagFor,
   hostKeysOf,
+  isPinnableCommand,
   quoteShellWord,
   reasonOf,
 } from "../provision.ts";
@@ -30,6 +33,8 @@ const ensureKey: ProvisionAction = {
   marker: "group-1",
   publicKey: PUBLIC_KEY,
 };
+
+const COMMAND_USER = "alice-c0123456789ab-ai";
 
 const linesOf = (script: string) => script.split("\n");
 
@@ -160,6 +165,86 @@ describe("buildProvisionScript", () => {
     expect(data.payload).toEqual({ argument: "run-as user" });
   });
 
+  describe("ensure-command-key", () => {
+    const ensureCommandKey: ProvisionAction = {
+      ...ensureKey,
+      action: "ensure-command-key",
+      user: COMMAND_USER,
+      command: `echo "it's" $HOME; \`id\`\nexit 0`,
+    };
+    const encoded = Buffer.from(ensureCommandKey.command, "utf8").toString(
+      "base64"
+    );
+
+    it("sends the command in base64, before the run-as user", () => {
+      expect(
+        linesOf(buildProvisionScript({ ...ensureCommandKey, runAs: "root" }))[1]
+      ).toBe(
+        `set -- 'ensure-command-key' '${COMMAND_USER}' 'group-1' '${PUBLIC_KEY}' '${encoded}' 'root'`
+      );
+      expect(linesOf(buildProvisionScript(ensureCommandKey))[1]).toBe(
+        `set -- 'ensure-command-key' '${COMMAND_USER}' 'group-1' '${PUBLIC_KEY}' '${encoded}'`
+      );
+    });
+
+    it("takes a command of 4096 bytes, counting each byte of UTF-8", () => {
+      expect(isPinnableCommand("x".repeat(COMMAND_MAX_BYTES))).toBe(true);
+      expect(isPinnableCommand("é".repeat(COMMAND_MAX_BYTES / 2))).toBe(true);
+      expect(() =>
+        buildProvisionScript({
+          ...ensureCommandKey,
+          command: "é".repeat(COMMAND_MAX_BYTES / 2),
+        })
+      ).not.toThrow();
+    });
+
+    it.each([
+      ["an empty command", ""],
+      ["a command of 4097 bytes", "x".repeat(COMMAND_MAX_BYTES + 1)],
+      ["a command that is 4097 bytes of UTF-8", `x${"é".repeat(2048)}`],
+      ["a command with a NUL", "echo a\0b"],
+      ["a command with half a surrogate pair", "echo \ud800"],
+    ])(
+      "refuses %s as P0's own bug, and keeps it out of the error",
+      (_name, command) => {
+        expect(isPinnableCommand(command)).toBe(false);
+        const data = errorOf(() =>
+          buildProvisionScript({ ...ensureCommandKey, command })
+        );
+        expect(data.type).toBe("unknown");
+        expect(data.payload).toEqual({ argument: "command" });
+        if (command) expect(JSON.stringify(data)).not.toContain(command);
+      }
+    );
+
+    it.each(["ensure-command-key", "remove-command-user"] as const)(
+      "refuses to %s for the agent's own user, as P0's own bug",
+      (action) => {
+        const data = errorOf(() =>
+          buildProvisionScript({
+            ...ensureCommandKey,
+            action,
+            user: "alice-ai",
+          })
+        );
+        expect(data.type).toBe("unknown");
+        expect(data.payload).toEqual({ argument: "command user name" });
+      }
+    );
+
+    it("sends a command user and a marker to remove", () => {
+      expect(
+        linesOf(
+          buildProvisionScript({
+            action: "remove-command-user",
+            user: COMMAND_USER,
+            marker: "group-1",
+          })
+        )[1]
+      ).toBe(`set -- 'remove-command-user' '${COMMAND_USER}' 'group-1'`);
+    });
+  });
+
   it("accepts a user of 32 characters and a marker of 64", () => {
     const user = `${"a".repeat(29)}-ai`;
     const marker = "m".repeat(64);
@@ -176,12 +261,18 @@ describe("commandTagFor", () => {
 
   it.each([
     [{ ...common, action: "ensure-key", publicKey: "k" }, "ensure-key", false],
+    [
+      { ...common, action: "ensure-command-key", publicKey: "k", command: "c" },
+      "ensure-command-key",
+      false,
+    ],
     [{ ...common, action: "set-run-as", runAs: [] }, "set-run-as-none", true],
     [
       { ...common, action: "set-run-as", runAs: ["root"] },
       "set-run-as-4813494d137e",
       true,
     ],
+    [{ ...common, action: "remove-command-user" }, "remove-command-user", true],
     [{ ...common, action: "remove-key" }, "remove-key", true],
   ] as const)(
     "tags %o as %s, taken over by a retry: %s",
@@ -228,6 +319,7 @@ describe("the argument patterns", () => {
     ["marker", MARKER_PATTERN],
     ["public key", PUBLIC_KEY_PATTERN],
     ["run-as user", RUN_AS_PATTERN],
+    ["command user name", COMMAND_USER_PATTERN],
   ])("are the ones the script checks the %s with", (what, pattern) => {
     const checked = new RegExp(`check '${what}' '([^']+)' "\\$`).exec(
       PROVISION_SCRIPT

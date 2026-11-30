@@ -3,9 +3,13 @@ import { describe, expect, it } from "vitest";
 import * as contract from "../connector.ts";
 
 describe("the contract the control plane reads", () => {
-  it("has the spec of the session access", () => {
-    expect(Object.keys(contract.AwsSsmAiConnectorSpec)).toEqual(["session"]);
+  it("has the specs of the session and command accesses", () => {
+    expect(Object.keys(contract.AwsSsmAiConnectorSpec)).toEqual([
+      "session",
+      "command",
+    ]);
     expect(contract.AwsSsmAiConnectorSpec.session.kind).toBe("resource-root");
+    expect(contract.AwsSsmAiConnectorSpec.command.kind).toBe("resource-root");
   });
 
   it("has the closed sets P0 reads off a failed call", () => {
