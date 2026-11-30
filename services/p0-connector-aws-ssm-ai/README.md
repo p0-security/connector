@@ -41,12 +41,16 @@ The user id is the secret's ARN.
   has no `Name` tag or EC2 refuses the call.
 
 A revoke fails when it can't remove access from the instance. `setPoliciesForUser` fails when
-`set-run-as` fails, and `deleteUser` fails when `remove-key` fails, so a stopped instance or
-an agent that breaks its own key removal fails the revoke. `deleteUser` then keeps the secret.
-P0 marks the request errored, and a person cleans up by hand, in this order:
+`set-run-as` fails, and `deleteUser` fails when `remove-key` (or a command grant's
+`remove-command-user`) fails, so a stopped instance or an agent that breaks its own key removal
+fails the revoke. `deleteUser` then keeps the secret. P0 marks the request errored, and a person
+cleans up by hand, in this order:
 
-1. On the instance, remove the key line that ends with `p0-ssh-ai:<marker>` from the user's
-   `~/.ssh/authorized_keys`, and the marker's two lines from `/etc/sudoers-p0`.
+1. On the instance, remove the marker's two lines from `/etc/sudoers-p0`. For a session grant,
+   remove the key line that ends with `p0-ssh-ai:<marker>` from the user's
+   `~/.ssh/authorized_keys`. For a command grant, delete the command user, its group and its
+   home: `pkill -KILL -u <command user>`, `userdel <command user>`, then
+   `rm -rf /home/<command user>`. `userdel -r` keeps a home that root owns.
 2. Delete the secret.
 
 P0 finds the group by its secret, so a secret deleted first hides what is left on the instance.
@@ -109,6 +113,36 @@ the spec, the router's type, the schemas, and the closed sets `AWS_SSM_AI_RUN_SC
 That entry loads no Lambda handler, no router, and neither the SSM client nor the secret manager
 client.
 
+## The command access
+
+`aws-ssm-ai.accesses.command` gives a holder group a key that runs one approved command, as
+often as the agent likes, until the grant's revoke. It works as the session access does, with
+these differences:
+
+- The user body is `{ user, secretName, runAs?, command }`. `command` is the approved command,
+  as the agent wrote it: 1 to 4096 bytes of UTF-8 with no NUL. P0 gives each command a secret
+  of its own, so a group has one.
+- The key signs in as a Linux user of the group's own, the command user, not as `user`. The
+  connector names it from `user` and the group's marker: at most 15 characters of `user`
+  without `-ai`, then `-c`, 12 hex digits of the marker and `-ai`, so `alice-ai` gets
+  `alice-c0123456789ab-ai`. The secret's `user` is the command user, so the gateway signs in
+  as it.
+- `provisionUser` runs `ensure-command-key`, which makes the command user with a home that root
+  owns. The agent owns its own user's home, and bash reads `~/.bashrc` there before it runs a
+  key line's command, so a key on that user would run what the agent wrote first.
+- Each policy is `{ runAs? }`. The union of the holders' run-as users goes into the command
+  user's own sudoers entry, which no other grant shares.
+- `deleteUser` runs `remove-command-user`, which deletes the command user. That frees its user
+  id, and the next user P0 makes on the instance can get it. A file, cron job or `at` job the
+  approved command left behind under that id then belongs to the new user, so an approved
+  command that plants a setuid file can reach a later grant's access. Whoever approves the
+  command sees it do that.
+
+The key line runs the approved command whatever command the agent sends, as the group's run-as
+user, or as the command user when `runAs` is blank. It ends the command after 50 seconds, the
+gateway's limit for one call, since the gateway's own `timeout` rides in the command the agent
+sends. The secret holds the same JSON.
+
 ## Ending open sessions
 
 `aws-ssm-ai.install.sessions.end` is a mutation that takes
@@ -144,8 +178,8 @@ than one call. Every call to SSM, its retries included, stops at that deadline.
 
 P0 tries a failed step twice more, half a second apart, while it still holds its lock. The
 script may still be running from the try before. So each command carries a comment,
-`p0-ssh-ai:<marker>:<action>`, where the action is `ensure-key`, `set-run-as-<hash>`,
-`set-run-as-none` or `remove-key`. The hash is the first 12 hex digits of the SHA-256 of the
+`p0-ssh-ai:<marker>:<action>`, where the action is `ensure-key`, `ensure-command-key`,
+`set-run-as-<hash>`, `set-run-as-none`, `remove-key` or `remove-command-user`. The hash is the first 12 hex digits of the SHA-256 of the
 sorted run-as users, so only a command for the same users counts as the same action. Before it
 sends anything, a run lists the instance's recent
 `AWS-RunShellScript` commands (`ssm:ListCommands`, every page) and looks at the ones of its
@@ -154,7 +188,7 @@ marker that haven't ended:
 - It waits for every one with another action, so a grant's and a revoke's changes land in the
   order P0 made them. A late `set-run-as` can't land after a revoke.
 - One with the same action it takes over instead of sending another, and polls it as its own.
-  It takes over the newest. `ensure-key` is never taken over: each try sends a new key, and the
+  It takes over the newest. `ensure-key` and `ensure-command-key` are never taken over: each try sends a new key, and the
   key a try stores must be the one it installed. That run waits for the earlier one and then
   sends its own, which replaces the earlier key.
 
@@ -206,11 +240,13 @@ only the bundle. The script runs as root. It takes everything as arguments and c
 API, so another transport can run the same script later. `buildProvisionScript` checks and
 quotes one action's arguments and returns the text to pass to `runScript`.
 
-| Action                                                    | What it does                                                                                                                                                                       |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ensure-key <user> <marker> <public key> [<run-as user>]` | Creates the Linux user when it is missing, puts the key in its `authorized_keys`, and prints the instance's SSH host keys. With a run-as user, the key line gets a forced command. |
-| `set-run-as <user> <marker> [<run-as user>...]`           | Gives the marker's entry in `/etc/sudoers-p0` the run-as users, or removes the entry when there are none. `visudo -cf` checks the file before an addition replaces it.             |
-| `remove-key <user> <marker>`                              | Removes the marker's key line, with or without a forced command, and its sudoers entry. It keeps the user and everything else.                                                     |
+| Action                                                                              | What it does                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ensure-key <user> <marker> <public key> [<run-as user>]`                           | Creates the Linux user when it is missing, puts the key in its `authorized_keys`, and prints the instance's SSH host keys. With a run-as user, the key line gets a forced command.              |
+| `ensure-command-key <command user> <marker> <public key> <command> [<run-as user>]` | Creates the command user when it is missing, with a home that root owns, writes the key line as its only line, and prints the host keys. The line runs only the command, which comes in base64. |
+| `set-run-as <user> <marker> [<run-as user>...]`                                     | Gives the marker's entry in `/etc/sudoers-p0` the run-as users, or removes the entry when there are none. `visudo -cf` checks the file before an addition replaces it.                          |
+| `remove-key <user> <marker>`                                                        | Removes the marker's key line, with or without a forced command, and its sudoers entry. It keeps the user and everything else.                                                                  |
+| `remove-command-user <command user> <marker>`                                       | Removes the marker's sudoers entry and the command user's key line, ends its processes, and deletes the user, its group and its home.                                                           |
 
 A marker names one holder group. An action only touches what carries its own marker, so two
 groups can share one Linux user. Running an action again changes nothing.
@@ -234,6 +270,32 @@ groups can share one Linux user. Running an action again changes nothing.
   the command to the login shell with its `$` unescaped, so that shell expands them before
   bash runs the command. `restrict` turns off the terminal, forwarding and `~/.ssh/rc`.
   Without a run-as user the line is the key and the marker alone.
+- `ensure-command-key` writes the key line as
+  `restrict,command="exec sudo -n -u <run-as user> -H -- /bin/bash -c <wrapper>" <key> p0-ssh-ai:<marker>`,
+  or `restrict,command="exec /bin/bash -c <wrapper>" ...` without a run-as user. The wrapper
+  is `'cd && c=\"$(printf %s \"$1\" | base64 -d && echo .)\" && exec timeout -k 2 50 /bin/bash -c -- \"${c%.}\" </dev/null' p0-ssh-ai \"<command in base64>\"`.
+  sshd runs it whatever command the agent sends, and it never reads `$SSH_ORIGINAL_COMMAND`.
+  Unlike a session's line, it runs no login shell: a run-as user's profile could hold what the
+  agent wrote, and nothing may run before the approved command.
+  The agent wrote the command, so it goes in as base64, which holds no quote, `$`, backslash or
+  line break that could end the `command="..."` option or reach the shell. The last shell
+  decodes it and runs it byte for byte. The dot keeps the command's trailing line breaks,
+  which `$(...)` would drop. The command lives only in the key line. The script takes the
+  base64 of at most 5464 characters, which is 4096 bytes. `timeout` ends the command with TERM
+  after 50 seconds, and with KILL two seconds later. GNU's `timeout` sends both to the command's
+  whole process group. The uutils `timeout` of Ubuntu 26.04 sends KILL only to the command's
+  shell, so there a process the command started that ignores TERM runs on.
+- The command user matches `^[a-z][a-z0-9_-]{0,14}-c[0-9a-f]{12}-ai$`, and the script refuses
+  any other name for the two command actions. Its home is `/home/<command user>`, with no files
+  from `/etc/skel`. Root owns the home and its `.ssh` (mode 750) and `authorized_keys` (mode
+  640), and the user's group can only read them. The script refuses a command user whose home
+  another user owns, or that `/etc/passwd` puts elsewhere, with exit 69.
+- `remove-command-user` goes in this order: the sudoers entry, the key line, every process of
+  the user (`kill -KILL -1` as the user), then `userdel`, `groupdel` and the home. `userdel`
+  refuses a user that still runs a process, so the script tries up to three times and then
+  exits 75. A command that runs as a run-as user ends at its own time limit. Each step skips
+  what is already gone. It refuses, with exit 69, a user whose home isn't the root-owned one
+  P0 gives a command user, such as an agent's own user that has a command user's name.
 - `set-run-as` writes one entry for the marker, `<user> ALL=(<run-as users>) NOPASSWD: ALL`,
   with the users separated by `, `. P0 sends them once each, sorted.
 - The script edits `authorized_keys` as the agent's user, with `setpriv`. The agent owns its
@@ -338,6 +400,7 @@ range. When no user has that name, it also refuses a group with it whose id is o
 - `timeout` from coreutils. The script uses its `-k` to send KILL after TERM.
 - `useradd`, `groupadd` and `groupdel`, which `ensure-key` checks for before it creates a user.
 - `sudo`, for a run-as user.
+- `base64` from coreutils, for a command grant, and `userdel` to revoke one.
 - The SSH host keys in `/etc/ssh`, for `ensure-key`.
 
 ### Tests
