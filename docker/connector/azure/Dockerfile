@@ -46,7 +46,15 @@ RUN npm install -g corepack && corepack enable yarn
 # npm exists only to install corepack. The runtime calls yarn. node-gyp is a
 # build tool the runtime never loads. npm bundles unpatched
 # http-cache-semantics, and node-gyp bundles undici 8.11.2.
-RUN rm -rf /usr/lib/node_modules/npm /usr/lib/node_modules/node-gyp \
+# Container Analysis reads /lib/apk/db/installed. This image has no apk
+# binary, so deleting the files leaves npm-12 and node-gyp recorded.
+RUN awk 'BEGIN{RS=""; ORS="\n\n"} $0 !~ /^P:(npm-12|node-gyp)(\n|$)/' \
+      /lib/apk/db/installed > /tmp/installed \
+ && grep -q '^P:nodejs-24$' /tmp/installed \
+ && ! grep -q '^P:npm-12$' /tmp/installed \
+ && ! grep -q '^P:node-gyp$' /tmp/installed \
+ && mv /tmp/installed /lib/apk/db/installed \
+ && rm -rf /usr/lib/node_modules/npm /usr/lib/node_modules/node-gyp \
  && rm -f /usr/bin/npm /usr/bin/npx \
  && rm -f /var/lib/db/sbom/npm-*.spdx.json /var/lib/db/sbom/node-gyp-*.spdx.json
 
