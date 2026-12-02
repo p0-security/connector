@@ -1,4 +1,4 @@
-import { createLogger } from "@p0security/connector-core";
+import { ConnectorError, createLogger } from "@p0security/connector-core";
 import {
   SecretAlreadyExistsError,
   SecretNotFoundError,
@@ -64,7 +64,15 @@ type FakeDbArgs = {
   exitedPids?: number[];
   terminateFails?: boolean;
   roleWriteFails?: boolean;
+  // roles whose drop fails with 2BP01, and the databases they still own objects in
+  ownedIn?: Record<string, string[]>;
+  // a SQLSTATE every `DROP ROLE` fails with
+  dropFailsWith?: string;
+  shdependFails?: boolean;
 };
+
+const serverError = (code: string) =>
+  Object.assign(new Error("server refused"), { code, severity: "ERROR" });
 
 const fakeDb = (args: FakeDbArgs = {}) => {
   const {
@@ -76,12 +84,26 @@ const fakeDb = (args: FakeDbArgs = {}) => {
     exitedPids = [],
     terminateFails = false,
     roleWriteFails = false,
+    ownedIn = {},
+    dropFailsWith,
+    shdependFails = false,
   } = args;
   secretValues.clear();
   for (const name of existingSecrets) secretValues.set(name, "old-password");
   return raw.mockImplementation(async (sql: string, bindings?: unknown[]) => {
     if (roleWriteFails && /^(CREATE|ALTER) ROLE/.test(sql)) {
       throw new Error("role write failed");
+    }
+    if (sql.startsWith("DROP ROLE")) {
+      if (dropFailsWith) throw serverError(dropFailsWith);
+      if (Object.keys(ownedIn).some((role) => sql.includes(`"${role}"`))) {
+        throw serverError("2BP01");
+      }
+    }
+    if (sql.includes("pg_shdepend")) {
+      if (shdependFails) throw serverError("57014");
+      const [role] = (bindings ?? []) as [string];
+      return { rows: (ownedIn[role] ?? []).map((datname) => ({ datname })) };
     }
     if (sql === "SELECT rolname FROM pg_roles WHERE rolname = ?") {
       const [name] = (bindings ?? []) as [string];
@@ -270,6 +292,101 @@ describe("Postgres deleteUser connector boundary", () => {
     ).rejects.toThrow("failed to end its open sessions");
     expect(filterDropStatements()).toEqual(['DROP ROLE IF EXISTS "p0_alice"']);
     expect(secretValues.has(ALICE_SECRET)).toBe(false);
+  });
+});
+
+describe("Postgres role drop with dependent objects", () => {
+  const CLEANUP =
+    'REASSIGN OWNED BY "p0_alice" TO <new owner>; DROP OWNED BY "p0_alice";';
+
+  it("names the user, its databases and the cleanup when the user still owns objects", async () => {
+    fakeDb({
+      existingRoles: ["p0_alice"],
+      existingSecrets: [ALICE_SECRET],
+      ownedIn: { p0_alice: ["analytics", "postgres"] },
+    });
+    const error = await client
+      .deleteUser({ userId: "p0_alice", userBody: "p0_alice", context })
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      code: "CONFLICT",
+      data: {
+        type: "dependency_violation",
+        payload: { username: "p0_alice", databases: "analytics, postgres" },
+      },
+    });
+    const { message } = (error as ConnectorError).data;
+    expect(message).toContain('drop the user "p0_alice"');
+    expect(message).toContain(
+      "in these databases: analytics, postgres. In each of them, run:"
+    );
+    expect(message).toContain(CLEANUP);
+  });
+
+  it("names the access role and its databases when the role still owns objects", async () => {
+    fakeDb({ ownedIn: { p0_role: ["postgres"] } });
+    await expect(
+      client.deleteAccessResource({ resourceId: "p0_role", context })
+    ).rejects.toMatchObject({
+      data: {
+        type: "dependency_violation",
+        payload: { rolename: "p0_role", databases: "postgres" },
+        message: expect.stringMatching(
+          /drop the role "p0_role".*REASSIGN OWNED BY "p0_role" TO <new owner>; DROP OWNED BY "p0_role";/
+        ),
+      },
+    });
+  });
+
+  it("still gives the cleanup when no database lists the dependency", async () => {
+    fakeDb({ ownedIn: { p0_alice: [] } });
+    await expect(
+      client.deleteUser({ userId: "p0_alice", userBody: "p0_alice", context })
+    ).rejects.toThrow(
+      `still owns objects or holds privileges. In each database where it does, run: ${CLEANUP}`
+    );
+  });
+
+  it("keeps the dependency error when the database lookup fails", async () => {
+    fakeDb({ ownedIn: { p0_role: ["postgres"] }, shdependFails: true });
+    await expect(
+      client.deleteAccessResource({ resourceId: "p0_role", context })
+    ).rejects.toMatchObject({
+      data: { type: "dependency_violation", payload: { databases: "" } },
+    });
+  });
+
+  it("reports sessions it could not end when the drop fails", async () => {
+    fakeDb({
+      existingRoles: ["p0_alice"],
+      openSessions: { p0_alice: [false] },
+      ownedIn: { p0_alice: ["postgres"] },
+    });
+    await expect(
+      client.deleteUser({ userId: "p0_alice", userBody: "p0_alice", context })
+    ).rejects.toMatchObject({
+      data: {
+        type: "dependency_violation",
+        payload: { sessionsNotEnded: true },
+      },
+    });
+  });
+
+  it("maps another PostgreSQL refusal to its connector error type", async () => {
+    fakeDb({ dropFailsWith: "42501" });
+    await expect(
+      client.deleteAccessResource({ resourceId: "p0_role", context })
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      data: { type: "insufficient_privileges", payload: { sqlState: "42501" } },
+    });
+  });
+
+  it("passes through a failure that PostgreSQL did not answer with", async () => {
+    fakeDb({ roleWriteFails: true });
+    await expect(
+      client.provisionUser({ userBody: "p0_alice", context })
+    ).rejects.not.toBeInstanceOf(ConnectorError);
   });
 });
 

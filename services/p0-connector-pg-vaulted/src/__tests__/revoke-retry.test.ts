@@ -30,6 +30,15 @@ const context = {
 
 const rootClient = newPgClient();
 
+const ownsObjectsIn = (
+  payload: { rolename: string } | { username: string }
+) => ({
+  data: {
+    type: "dependency_violation",
+    payload: { ...payload, databases: PG_DATABASE },
+  },
+});
+
 const canLogin = async (role: string) => {
   const { rows } = await rootClient.raw<{ rows: { rolcanlogin: boolean }[] }>(
     "SELECT rolcanlogin FROM pg_roles WHERE rolname = ?",
@@ -96,7 +105,9 @@ describe.skipIf("CI" in process.env)(
 
       it("fails the first revoke at the login's drop, with the login disabled", async () => {
         await revokeSteps();
-        await expect(deleteLogin()).rejects.toThrow();
+        await expect(deleteLogin()).rejects.toMatchObject(
+          ownsObjectsIn({ username: LOGIN })
+        );
         expect(await canLogin(LOGIN)).toBe(false);
         expect(await canLogin(RESOURCE)).toBeUndefined();
       });
@@ -104,7 +115,9 @@ describe.skipIf("CI" in process.env)(
       it("retries every finished step without an error, and keeps the login disabled", async () => {
         await revokeSteps();
         expect(await canLogin(LOGIN)).toBe(false);
-        await expect(deleteLogin()).rejects.toThrow();
+        await expect(deleteLogin()).rejects.toMatchObject(
+          ownsObjectsIn({ username: LOGIN })
+        );
       });
 
       it("drops the login on the retry after an admin moves its objects", async () => {
@@ -113,6 +126,45 @@ describe.skipIf("CI" in process.env)(
         await revokeSteps();
         await deleteLogin();
         expect(await canLogin(LOGIN)).toBeUndefined();
+      });
+    });
+
+    describe("role access, when the access role owns objects", () => {
+      const LOGIN = "p0_owner_login";
+      const RESOURCE = "p0_owner_resource";
+      const TABLE = "test_owner_owned";
+      const client = newConnClient();
+
+      beforeAll(async () => {
+        await client.provisionUser({ userBody: LOGIN, context });
+        await client.createAccessResource({ resourceBody: RESOURCE, context });
+        await client.bindAccessResource({
+          userId: LOGIN,
+          userBody: LOGIN,
+          resourceId: RESOURCE,
+          context,
+        });
+        // As if the grantee ran `SET ROLE` before it created a table
+        await rootClient.raw(`CREATE TABLE ?? (id int)`, [TABLE]);
+        await rootClient.raw(`ALTER TABLE ?? OWNER TO ??`, [TABLE, RESOURCE]);
+      });
+
+      afterAll(async () => {
+        await rootClient.raw(`DROP TABLE IF EXISTS ??`, [TABLE]);
+        await dropRole(RESOURCE);
+        await dropRole(LOGIN);
+      });
+
+      it("names the access role and its database when its drop fails", async () => {
+        await client.unbindAccessResource({
+          userId: LOGIN,
+          userBody: LOGIN,
+          resourceId: RESOURCE,
+          context,
+        });
+        await expect(
+          client.deleteAccessResource({ resourceId: RESOURCE, context })
+        ).rejects.toMatchObject(ownsObjectsIn({ rolename: RESOURCE }));
       });
     });
 

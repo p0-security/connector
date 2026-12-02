@@ -1,6 +1,7 @@
 import {
   type ConnectorContext,
   ConnectorError,
+  type ConnectorErrorData,
   type Logger,
 } from "@p0security/connector-core";
 import { escapeLiteral } from "pg";
@@ -15,6 +16,7 @@ import {
   renderScramVerifier,
   writeGrantSecret,
 } from "../../grant-secret.ts";
+import { sqlStateOf, toConnectorError } from "../../postgres/errors.ts";
 import { ident } from "../../sql/identifier.ts";
 import type { PgClientParams, PgRequestContext } from "./definition.ts";
 
@@ -185,9 +187,68 @@ export const listDatabases = async (client: PgClient, logger: Logger) => {
   return res.rows.map(({ datname }) => ({ key: datname, value: datname }));
 };
 
+/** Where `role` owns objects or holds privileges: databases, and shared objects. */
+const dependentDatabases = async (
+  client: PgClient,
+  role: string
+): Promise<{ databases: string[]; onSharedObjects: boolean }> => {
+  // A shared object, such as a database, has `dbid` 0 and so no `datname`
+  const res = await client.raw<{ rows: { datname: string | null }[] }>(
+    `SELECT DISTINCT d.datname FROM pg_shdepend s
+      LEFT JOIN pg_database d ON d.oid = s.dbid
+      JOIN pg_roles r ON r.oid = s.refobjid
+      WHERE s.refclassid = 'pg_authid'::regclass AND r.rolname = ?
+      ORDER BY d.datname`,
+    [role]
+  );
+  const databases = res.rows.flatMap(({ datname }) => datname ?? []);
+  return { databases, onSharedObjects: databases.length < res.rows.length };
+};
+
+/** Drops a login or access role; on 2BP01, tells an admin how to clean up. */
+const dropRole = async (
+  client: PgClient,
+  logger: Logger,
+  role: string,
+  kind: "role" | "user",
+  extra: ConnectorErrorData["payload"] = {}
+): Promise<void> => {
+  const quoted = ident(role);
+  try {
+    await client.raw(`DROP ROLE IF EXISTS ${quoted}`);
+  } catch (error) {
+    if (sqlStateOf(error) !== "2BP01") throw error;
+    // A failed lookup must not hide the 2BP01: the cleanup works without the list
+    const { databases, onSharedObjects } = await dependentDatabases(
+      client,
+      role
+    ).catch(() => ({ databases: [], onSharedObjects: false }));
+    logger.warn(
+      { databases, onSharedObjects },
+      "PostgreSQL refused the drop: the role has dependents"
+    );
+    const where =
+      databases.length > 0
+        ? ` in these databases: ${databases.join(", ")}. In each of them`
+        : ". In each database where it does";
+    throw new ConnectorError({
+      type: "dependency_violation",
+      message: `PostgreSQL could not drop the ${kind} ${quoted}, because it still owns objects or holds privileges${where}, run: REASSIGN OWNED BY ${quoted} TO <new owner>; DROP OWNED BY ${quoted};`,
+      payload: {
+        [kind === "user" ? "username" : "rolename"]: role,
+        databases: databases.join(", "),
+        sqlState: "2BP01",
+        ...extra,
+      },
+      cause: error,
+    });
+  }
+};
+
 /**
  * Runs `handler` with a Postgres client and a logger scoped to the request's
- * database and the supplied fields.
+ * database and the supplied fields. A failure PostgreSQL answered with becomes
+ * a typed {@link ConnectorError}.
  */
 export const withMethodContext = async <O>(
   ctx: ConnectorContext,
@@ -199,7 +260,13 @@ export const withMethodContext = async <O>(
   const logger = ctx.logger.child({ host, port, ...logFields });
   return await withPgClient(context.db, logger, async (client) =>
     handler({ client, logger })
-  );
+  ).catch((error: unknown) => {
+    if (sqlStateOf(error) === undefined) throw error;
+    const failure = toConnectorError(error);
+    // The error's message quotes the statement, which can hold a password verifier
+    logger.warn(failure.data.payload, "PostgreSQL refused the operation");
+    throw failure;
+  });
 };
 
 /**
@@ -387,7 +454,9 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
             });
           }
         }
-        await client.raw(`DROP ROLE IF EXISTS ${ident(username)}`);
+        await dropRole(client, logger, username, "user", {
+          sessionsNotEnded: sessionsError !== undefined,
+        });
         logger.info("dropped Postgres user");
         const secrets = await grantSecretManager(context);
         await deleteGrantSecret(secrets, grantSecretRef(context, username));
@@ -423,7 +492,7 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
       { rolename },
       async ({ client, logger }) => {
         await assertNotConnectorRole(client, context, [rolename]);
-        await client.raw(`DROP ROLE IF EXISTS ${ident(rolename)}`);
+        await dropRole(client, logger, rolename, "role");
         logger.info("dropped Postgres role");
       }
     ),
