@@ -32,13 +32,29 @@ export const roleExists = async (
   return res.rows.length > 0;
 };
 
-/**
- * `LOGIN` is set every time, so a login left `NOLOGIN` by a failed
- * `deleteUser` can sign in again. Utility statements take no bind
- * parameters, so the timestamp is escaped inline.
- */
+/** Whether `GRANT role TO member` holds. False if either role is gone. */
+export const isDirectMember = async (
+  client: PgClient,
+  role: string,
+  member: string
+): Promise<boolean> => {
+  const res = await client.raw<{ rows: unknown[] }>(
+    `SELECT 1 FROM pg_auth_members m
+      JOIN pg_roles r ON r.oid = m.roleid
+      JOIN pg_roles u ON u.oid = m.member
+      WHERE r.rolname = ? AND u.rolname = ?`,
+    [role, member]
+  );
+  return res.rows.length > 0;
+};
+
+// Utility statements take no bind parameters, so the timestamp is escaped inline
+const renderValidUntil = (grantEndsAt: string): string =>
+  `VALID UNTIL ${escapeLiteral(new Date(grantEndsAt).toISOString())}`;
+
+// Grant only: revoke must never re-enable a `NOLOGIN` login
 const renderLoginUntil = (grantEndsAt: string): string =>
-  `WITH LOGIN VALID UNTIL ${escapeLiteral(new Date(grantEndsAt).toISOString())}`;
+  `WITH LOGIN ${renderValidUntil(grantEndsAt)}`;
 
 const grantSecretManager = async (context: PgRequestContext) => {
   const { cloud, managerSecret } = context.db;
@@ -47,6 +63,13 @@ const grantSecretManager = async (context: PgRequestContext) => {
 
 const extendLogin = (client: PgClient, username: string, grantEndsAt: string) =>
   client.raw(`ALTER ROLE ${ident(username)} ${renderLoginUntil(grantEndsAt)}`);
+
+const moveLoginEnd = (
+  client: PgClient,
+  username: string,
+  grantEndsAt: string
+) =>
+  client.raw(`ALTER ROLE ${ident(username)} ${renderValidUntil(grantEndsAt)}`);
 
 /**
  * Returns the names whose permissions the connector's own identity holds:
@@ -240,9 +263,7 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
   },
 
   /**
-   * Writes even when only identifying: the framework's `provisionUser` calls
-   * `createUser` only for a missing login, so this is the one place an
-   * existing shared login's end can move.
+   * Read-only, because revoke calls it too.
    *
    * A login without its secret counts as missing. Nobody can have read its
    * password, so `createUser` can safely set a new one.
@@ -264,11 +285,6 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
           return null;
         }
         await assertNotConnectorRole(client, context, [username]);
-        await extendLogin(client, username, context.grantEndsAt);
-        logger.info(
-          { grantEndsAt: context.grantEndsAt },
-          "moved Postgres user's login end"
-        );
         return username;
       }
     ),
@@ -425,7 +441,11 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
       async ({ client, logger }) => {
         await assertNotConnectorRole(client, context, [rolename, username]);
         await client.raw(`GRANT ${ident(rolename)} TO ${ident(username)}`);
-        logger.info("granted Postgres role to user");
+        await extendLogin(client, username, context.grantEndsAt);
+        logger.info(
+          { grantEndsAt: context.grantEndsAt },
+          "granted Postgres role to user"
+        );
       }
     ),
 
@@ -441,8 +461,16 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
       { rolename, username },
       async ({ client, logger }) => {
         await assertNotConnectorRole(client, context, [rolename, username]);
-        await client.raw(`REVOKE ${ident(rolename)} FROM ${ident(username)}`);
-        logger.info("revoked Postgres role from user");
+        if (await isDirectMember(client, rolename, username)) {
+          await client.raw(`REVOKE ${ident(rolename)} FROM ${ident(username)}`);
+          logger.info("revoked Postgres role from user");
+        } else {
+          logger.info("Postgres role already revoked from user");
+        }
+        // `VALID UNTIL` only, so a retried revoke keeps the login disabled
+        if (await roleExists(client, username)) {
+          await moveLoginEnd(client, username, context.grantEndsAt);
+        }
       }
     ),
 });

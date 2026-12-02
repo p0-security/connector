@@ -9,6 +9,7 @@ import { ident } from "../../sql/identifier.ts";
 import {
   assertGrantableRole,
   assertNotConnectorRole,
+  isDirectMember,
   listDatabases,
   listGrantableRoles,
   newCommonPgPrimitives,
@@ -54,19 +55,29 @@ export const router = (t: AnyConnectorTRPCInstance) =>
           { resourceBody, policy },
           async ({ client, logger }) => {
             await assertNotConnectorRole(client, context, [resourceBody]);
+            let revoked = false;
             const type = policy.type;
             switch (type) {
               case "role": {
-                await client.raw(
-                  `REVOKE ${ident(policy.rolename)} FROM ${ident(resourceBody)}`
-                );
+                if (
+                  await isDirectMember(client, policy.rolename, resourceBody)
+                ) {
+                  await client.raw(
+                    `REVOKE ${ident(policy.rolename)} FROM ${ident(resourceBody)}`
+                  );
+                  revoked = true;
+                }
                 break;
               }
               default: {
                 throw throwAssertNever(type);
               }
             }
-            logger.info("revoked policy from Postgres resource");
+            logger.info(
+              revoked
+                ? "revoked policy from Postgres resource"
+                : "Postgres resource no longer holds the policy"
+            );
           }
         );
       },

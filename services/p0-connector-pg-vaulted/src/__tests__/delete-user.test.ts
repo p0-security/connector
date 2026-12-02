@@ -57,6 +57,8 @@ type FakeDbArgs = {
   connectorHeldRoles?: string[];
   existingRoles?: string[];
   existingSecrets?: string[];
+  // [role, member] pairs
+  memberships?: [string, string][];
   openSessions?: Record<string, boolean[]>;
   // pids whose sessions exited on their own before the re-check
   exitedPids?: number[];
@@ -69,6 +71,7 @@ const fakeDb = (args: FakeDbArgs = {}) => {
     connectorHeldRoles = [],
     existingRoles = [],
     existingSecrets = [],
+    memberships = [],
     openSessions = {},
     exitedPids = [],
     terminateFails = false,
@@ -83,6 +86,11 @@ const fakeDb = (args: FakeDbArgs = {}) => {
     if (sql === "SELECT rolname FROM pg_roles WHERE rolname = ?") {
       const [name] = (bindings ?? []) as [string];
       return { rows: existingRoles.includes(name) ? [{ rolname: name }] : [] };
+    }
+    if (sql.includes("JOIN pg_roles u")) {
+      const [role, member] = (bindings ?? []) as [string, string];
+      const found = memberships.some(([r, m]) => r === role && m === member);
+      return { rows: found ? [{}] : [] };
     }
     if (sql.includes("FROM pg_roles")) {
       const [names] = (bindings ?? []) as [string[]];
@@ -121,7 +129,8 @@ vi.mock("../dbclient.ts", () => ({
 const client = router(t).createCaller({ logger: createLogger() });
 
 const GRANT_ENDS_AT = "2026-12-01T17:30:00-05:00";
-const LOGIN_UNTIL = "WITH LOGIN VALID UNTIL '2026-12-01T22:30:00.000Z'";
+const VALID_UNTIL = "VALID UNTIL '2026-12-01T22:30:00.000Z'";
+const LOGIN_UNTIL = `WITH LOGIN ${VALID_UNTIL}`;
 
 const context = {
   requestId: "test-request-id",
@@ -147,6 +156,13 @@ const filterWriteStatements = () =>
   sqlCalls().filter(
     (sql) =>
       /^(CREATE|ALTER|DROP) ROLE/.test(sql) ||
+      sql.includes("pg_terminate_backend")
+  );
+
+const filterGrantAndWriteStatements = () =>
+  sqlCalls().filter(
+    (sql) =>
+      /^(GRANT|REVOKE|CREATE ROLE|ALTER ROLE|DROP ROLE)/.test(sql) ||
       sql.includes("pg_terminate_backend")
   );
 
@@ -268,12 +284,11 @@ describe("Postgres shared login end", () => {
     expect(filterWriteStatements()[0]).not.toContain(password);
   });
 
-  it("moves an existing user's end, turns login back on and keeps the user", async () => {
+  // Bind moves the end, so provisioning an existing user writes nothing
+  it("keeps an existing user and its password", async () => {
     fakeDb({ existingRoles: ["p0_alice"], existingSecrets: [ALICE_SECRET] });
     await client.provisionUser({ userBody: "p0_alice", context });
-    expect(filterWriteStatements()).toEqual([
-      `ALTER ROLE "p0_alice" ${LOGIN_UNTIL}`,
-    ]);
+    expect(filterWriteStatements()).toEqual([]);
     expect(secretValues.get(ALICE_SECRET)).toBe("old-password");
   });
 
@@ -315,12 +330,25 @@ describe("Postgres shared login end", () => {
     expect(filterWriteStatements()).toEqual([]);
   });
 
-  it("moves an existing user's end when it identifies the user", async () => {
+  // Revoke identifies the user too, so identifying must not re-enable it
+  it("writes nothing when it identifies an existing user", async () => {
     fakeDb({ existingRoles: ["p0_alice"], existingSecrets: [ALICE_SECRET] });
     await expect(
       client.identifyUser({ userBody: "p0_alice", context })
     ).resolves.toBe("p0_alice");
-    expect(filterWriteStatements()).toEqual([
+    expect(filterWriteStatements()).toEqual([]);
+  });
+
+  it("moves the user's end and allows sign-in when it binds a grant", async () => {
+    fakeDb({ existingRoles: ["p0_alice", "p0_role"] });
+    await client.bindAccessResource({
+      userId: "p0_alice",
+      userBody: "p0_alice",
+      resourceId: "p0_role",
+      context,
+    });
+    expect(filterGrantAndWriteStatements()).toEqual([
+      'GRANT "p0_role" TO "p0_alice"',
       `ALTER ROLE "p0_alice" ${LOGIN_UNTIL}`,
     ]);
   });
@@ -348,5 +376,74 @@ describe("Postgres shared login end", () => {
       })
     ).rejects.toThrow();
     expect(raw).not.toHaveBeenCalled();
+  });
+});
+
+describe("Postgres revoke retries", () => {
+  const unbind = () =>
+    client.unbindAccessResource({
+      userId: "p0_alice",
+      userBody: "p0_alice",
+      resourceId: "p0_role",
+      context,
+    });
+
+  it("unbinds a bound grant and moves the user's end without allowing sign-in", async () => {
+    fakeDb({
+      existingRoles: ["p0_alice", "p0_role"],
+      memberships: [["p0_role", "p0_alice"]],
+    });
+    await unbind();
+    expect(filterGrantAndWriteStatements()).toEqual([
+      'REVOKE "p0_role" FROM "p0_alice"',
+      `ALTER ROLE "p0_alice" ${VALID_UNTIL}`,
+    ]);
+  });
+
+  it("skips the unbind when an earlier attempt already dropped the access role", async () => {
+    fakeDb({ existingRoles: ["p0_alice"] });
+    await unbind();
+    expect(filterGrantAndWriteStatements()).toEqual([
+      `ALTER ROLE "p0_alice" ${VALID_UNTIL}`,
+    ]);
+  });
+
+  it("writes nothing to unbind when the user is gone", async () => {
+    await unbind();
+    expect(filterGrantAndWriteStatements()).toEqual([]);
+  });
+
+  it("skips removing a role policy that is no longer granted", async () => {
+    await client.removePoliciesFromResource({
+      resourceId: "p0_role",
+      policies: [{ type: "role", rolename: "app_rw" }],
+      context,
+    });
+    expect(filterGrantAndWriteStatements()).toEqual([]);
+  });
+
+  it("never re-enables sign-in when it retries a revoke after a failed user drop", async () => {
+    // The first attempt dropped the access role, then failed to drop the user
+    fakeDb({ existingRoles: ["p0_alice"], existingSecrets: [ALICE_SECRET] });
+    await client.identifyUser({ userBody: "p0_alice", context });
+    await unbind();
+    await client.removePoliciesFromResource({
+      resourceId: "p0_role",
+      policies: [{ type: "role", rolename: "app_rw" }],
+      context,
+    });
+    await client.deleteAccessResource({ resourceId: "p0_role", context });
+    await client.deleteUser({
+      userId: "p0_alice",
+      userBody: "p0_alice",
+      context,
+    });
+    expect(filterGrantAndWriteStatements()).toEqual([
+      `ALTER ROLE "p0_alice" ${VALID_UNTIL}`,
+      'DROP ROLE IF EXISTS "p0_role"',
+      'ALTER ROLE "p0_alice" NOLOGIN',
+      expect.stringContaining("pg_terminate_backend"),
+      'DROP ROLE IF EXISTS "p0_alice"',
+    ]);
   });
 });
