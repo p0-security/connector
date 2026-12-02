@@ -32,20 +32,7 @@ export const roleExists = async (
   return res.rows.length > 0;
 };
 
-/**
- * Whether `member` is a direct member of `role`, that is, whether
- * `GRANT role TO member` is in place. False when either role is missing, so a
- * revoke retried after a drop finds nothing to undo.
- *
- * A grant is a chain of two links, and revoke checks each with this:
- * - binding (`GRANT ephemeral TO login`): unbind passes `role` = the
- *   ephemeral role (`p0_...`) and `member` = the login
- * - policy (`GRANT requested TO ephemeral`): remove policy passes `role` =
- *   the requested role and `member` = the ephemeral role
- *
- * @param role the role that was granted
- * @param member the role it was granted to
- */
+/** Whether `GRANT role TO member` holds. False if either role is gone. */
 export const isDirectMember = async (
   client: PgClient,
   role: string,
@@ -65,8 +52,7 @@ export const isDirectMember = async (
 const renderValidUntil = (grantEndsAt: string): string =>
   `VALID UNTIL ${escapeLiteral(new Date(grantEndsAt).toISOString())}`;
 
-// Only a grant sets `LOGIN`, so that a login a failed `deleteUser` left
-// `NOLOGIN` can sign in again
+// Grant only: revoke must never re-enable a `NOLOGIN` login
 const renderLoginUntil = (grantEndsAt: string): string =>
   `WITH LOGIN ${renderValidUntil(grantEndsAt)}`;
 
@@ -277,8 +263,7 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
   },
 
   /**
-   * Read-only, because revoke calls it too. Bind and unbind move the login's
-   * end.
+   * Read-only, because revoke calls it too.
    *
    * A login without its secret counts as missing. Nobody can have read its
    * password, so `createUser` can safely set a new one.
@@ -443,10 +428,7 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
       }
     ),
 
-  /**
-   * Grants the access resource's role to the user, conferring its policies,
-   * and moves the shared login's end to its latest grant.
-   */
+  /** Grants the access resource's role to the user, conferring its policies. */
   bindResourceToUser: async (
     context: PgRequestContext,
     rolename: string,
@@ -467,11 +449,7 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
       }
     ),
 
-  /**
-   * Revokes the access resource's role from the user, if still granted, and
-   * moves the login's end back to its latest remaining grant. Leaves `LOGIN`
-   * as it is, so a retried revoke never re-enables the login.
-   */
+  /** Revokes the access resource's role from the user. */
   unbindResourceFromUser: async (
     context: PgRequestContext,
     rolename: string,
@@ -489,6 +467,7 @@ export const newCommonPgPrimitives = (ctx: ConnectorContext) => ({
         } else {
           logger.info("Postgres role already revoked from user");
         }
+        // `VALID UNTIL` only, so a retried revoke keeps the login disabled
         if (await roleExists(client, username)) {
           await moveLoginEnd(client, username, context.grantEndsAt);
         }
