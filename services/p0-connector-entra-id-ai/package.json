@@ -1,0 +1,39 @@
+{
+  "name": "@p0security/p0-connector-entra-id-ai",
+  "version": "1.1.1",
+  "description": "P0 Microsoft Entra ID (AI) connector (Azure Container Apps)",
+  "type": "module",
+  "exports": {
+    ".": {
+      "@p0security/development": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./connector": {
+      "@p0security/development": "./src/connector.ts",
+      "default": "./dist/connector.js"
+    }
+  },
+  "scripts": {
+    "format": "prettier --write '**/*.{html,js,ts,json,less,md}'",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo",
+    "build": "tsc --build"
+  },
+  "dependencies": {
+    "@azure/identity": "^4.13.0",
+    "@microsoft/microsoft-graph-client": "^3.0.7",
+    "@microsoft/microsoft-graph-types": "^2.43.1",
+    "@p0security/connector-core": "workspace:^",
+    "@trpc/server": "^11.10.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@trivago/prettier-plugin-sort-imports": "^5.2.2",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.2",
+    "vitest": "^4.0.18"
+  },
+  "lint-staged": {
+    "*.(md|yaml|yml|json|js|ts|jsx|tsx)": "prettier --check"
+  }
+}

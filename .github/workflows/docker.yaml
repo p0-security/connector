@@ -280,6 +280,10 @@ jobs:
             dockerfile: docker/connector/lambda/Dockerfile
             WORKSPACE: "@p0security/p0-connector-aws-ssm-ai"
             context: .
+          - image: p0-connector-entra-id-ai-azure
+            dockerfile: docker/connector/azure/Dockerfile
+            WORKSPACE: "@p0security/p0-connector-entra-id-ai"
+            context: .
 
     steps:
       - uses: actions/checkout@v5
