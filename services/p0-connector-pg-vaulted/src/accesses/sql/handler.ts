@@ -9,8 +9,10 @@ import { ident, privilegeKeyword, tableIdent } from "../../sql/identifier.ts";
 import {
   assertGrantableRole,
   assertNotConnectorRole,
+  isDirectMember,
   listDatabases,
   newCommonPgPrimitives,
+  roleExists,
   withMethodContext,
   withPgClient,
 } from "../common/handler.ts";
@@ -65,31 +67,60 @@ export const router = (t: AnyConnectorTRPCInstance) =>
           { resourceBody, policy },
           async ({ client, logger }) => {
             await assertNotConnectorRole(client, context, [resourceBody]);
+            // A dropped role, schema or table took its privileges with it
+            if (!(await roleExists(client, resourceBody))) {
+              logger.info("Postgres resource already dropped");
+              return;
+            }
+            let revoked = false;
             const type = policy.type;
             switch (type) {
               case "role": {
-                await client.raw(
-                  `REVOKE ${ident(policy.rolename)} FROM ${ident(resourceBody)}`
-                );
+                if (
+                  await isDirectMember(client, policy.rolename, resourceBody)
+                ) {
+                  await client.raw(
+                    `REVOKE ${ident(policy.rolename)} FROM ${ident(resourceBody)}`
+                  );
+                  revoked = true;
+                }
                 break;
               }
               case "schema-privilege": {
-                await client.raw(
-                  `REVOKE ${privilegeKeyword(policy.privilege, SCHEMA_PRIVILEGES)} ON SCHEMA ${ident(policy.schema)} FROM ${ident(resourceBody)}`
+                const schema = await client.raw<{ rows: unknown[] }>(
+                  "SELECT 1 FROM pg_namespace WHERE nspname = ?",
+                  [policy.schema]
                 );
+                if (schema.rows.length > 0) {
+                  await client.raw(
+                    `REVOKE ${privilegeKeyword(policy.privilege, SCHEMA_PRIVILEGES)} ON SCHEMA ${ident(policy.schema)} FROM ${ident(resourceBody)}`
+                  );
+                  revoked = true;
+                }
                 break;
               }
               case "table-privilege": {
-                await client.raw(
-                  `REVOKE ${privilegeKeyword(policy.privilege, TABLE_PRIVILEGES)} ON TABLE ${tableIdent(policy.table)} FROM ${ident(resourceBody)}`
-                );
+                const table = tableIdent(policy.table);
+                const found = await client.raw<{
+                  rows: { found: boolean }[];
+                }>("SELECT to_regclass(?) IS NOT NULL AS found", [table]);
+                if (found.rows[0]?.found) {
+                  await client.raw(
+                    `REVOKE ${privilegeKeyword(policy.privilege, TABLE_PRIVILEGES)} ON TABLE ${table} FROM ${ident(resourceBody)}`
+                  );
+                  revoked = true;
+                }
                 break;
               }
               default: {
                 throw throwAssertNever(type);
               }
             }
-            logger.info("revoked policy from Postgres resource");
+            logger.info(
+              revoked
+                ? "revoked policy from Postgres resource"
+                : "Postgres resource no longer holds the policy"
+            );
           }
         );
       },

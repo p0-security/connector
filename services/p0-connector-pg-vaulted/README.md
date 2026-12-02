@@ -82,18 +82,22 @@ manager or a role the manager inherits.
 ### Shared login
 
 One grant login serves every active grant of one principal on one target. Each grant still gets
-its own access role, so only the login is shared. P0 holds a lock on the login while it
-provisions or deletes it, and the connector keeps no state about grants.
+its own access role, so only the login is shared. P0 holds a lock on the login for all
+the steps of a grant or a revoke, and the connector keeps no state about grants.
 
 - Every request to the `role` and `sql` accesses must carry `grantEndsAt` in its context: the
   latest end among the login's active grants, as an ISO 8601 timestamp with an offset. A request
   without it is refused before the connector connects. A login with no end is never created.
-- When the connector finds or creates the login, it sets `LOGIN` and sets `VALID UNTIL` from
-  `grantEndsAt`. This applies to `provisionUser` and to `identifyUser`.
-  - P0 provisions on each grant, and again when a grant leaves while others remain, so the end
-    follows the latest active grant.
-  - `LOGIN` is set every time, so a login left `NOLOGIN` by a failed `deleteUser` can sign in
-    again.
+- `identifyUser` only reads. `provisionUser` writes only when it creates the login, or sets a new
+  password on a login whose secret is missing.
+- Binding moves the login's end. P0 sends the other grants' latest end as `grantEndsAt`, so the
+  end follows the latest active grant.
+  - `bindAccessResource` sets `LOGIN` and `VALID UNTIL`, so a grant can sign in again with a login
+    that a failed `deleteUser` left `NOLOGIN`.
+  - `unbindAccessResource` sets only `VALID UNTIL`. Revoke never sets `LOGIN`.
+- Every revoke step does nothing if its work is already done, so P0 can retry a failed revoke. It
+  revokes a role only if the link is still in place, and a privilege only if its role, schema or
+  table still exists.
 - P0 calls `deleteUser` only after the last grant leaves. The connector:
   1. Sets the login to `NOLOGIN`.
   2. Ends its open sessions with `pg_terminate_backend`. Install validation checks that the
