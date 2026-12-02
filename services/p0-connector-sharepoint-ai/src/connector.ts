@@ -1,0 +1,12 @@
+/** The parsers and router type the P0 control plane builds its typed client
+ * against.
+ *
+ * A separate entry point from `run-azure.ts`, which starts the server on
+ * import. The control plane needs the contract, not the server.
+ */
+import type { connectorRouter } from "./router.ts";
+
+export { connectorRouter } from "./router.ts";
+export type SharePointAiConnectorRouter = typeof connectorRouter;
+
+export { spec as siteSpec } from "./accesses/site/definition.ts";
