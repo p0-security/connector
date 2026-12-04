@@ -86,6 +86,10 @@ const NETWORK_CODE =
  * `ERR_TLS_CERT_ALTNAME_INVALID`. */
 const CERTIFICATE_CODE = /^(ERR_TLS_|CERT_|UNABLE_TO_|DEPTH_ZERO_)|_CERT/;
 
+/** The SQLSTATE of an error the server answered with, or undefined. */
+export const sqlStateOf = (error: unknown): string | undefined =>
+  serverError.safeParse(error).data?.code;
+
 const codedError = z.object({ code: z.string() });
 
 /** knex's error when no connection came free in time. */
@@ -102,9 +106,8 @@ const poolTimeout = z.object({ name: z.literal("KnexTimeoutError") });
  */
 export const toConnectorError = (error: unknown): ConnectorError => {
   if (error instanceof ConnectorError) return error;
-  const server = serverError.safeParse(error);
-  if (server.success) {
-    const sqlState = server.data.code;
+  const sqlState = sqlStateOf(error);
+  if (sqlState !== undefined) {
     const failure =
       FAILURES[sqlState] ?? FAILURES[sqlState.slice(0, 2)] ?? UNKNOWN;
     return new ConnectorError({ ...failure, payload: { sqlState } });
