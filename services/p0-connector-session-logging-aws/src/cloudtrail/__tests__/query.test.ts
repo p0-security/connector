@@ -115,20 +115,34 @@ describe("composeInsightsQuery regex literals", () => {
       roleName: "Billing/x",
       value: "bob@example.com",
     },
-    { kind: "source-identity", value: "bob@example.com" },
   ];
 
   it.each(identities)(
     "holds no unescaped / inside the literal: %o",
     (identity) => {
       const query = composeInsightsQuery({ ...idcQuery, identity });
-      for (const { body, rest } of regexLiterals(query)) {
+      const literals = regexLiterals(query);
+      // One literal to check, so that the loop below can't pass on none.
+      expect(literals).toHaveLength(1);
+      for (const { body, rest } of literals) {
         // The first unescaped `/` is the closing delimiter, the line's last.
         expect(rest).toBe("");
         expect(body.endsWith("$")).toBe(true);
       }
     }
   );
+
+  it("writes no regex literal for a source identity without a role", () => {
+    const query = composeInsightsQuery({
+      ...idcQuery,
+      identity: { kind: "source-identity", value: "bob@example.com" },
+    });
+    expect(regexLiterals(query)).toEqual([]);
+    expect(query).not.toContain("=~");
+    expect(query).toContain(
+      '| filter userIdentity.sessionContext.sourceIdentity = "bob@example.com"'
+    );
+  });
 
   it("scans for the closing delimiter the way Logs Insights does", () => {
     expect(regexLiterals("| filter a =~ /(?i)^x[^/]+$/")[0]?.rest).toBe("]+$/");

@@ -259,6 +259,66 @@ describe("eventMatches", () => {
     ).toBe(false);
   });
 
+  // The identity's regex source is shared with the Logs Insights query, so its
+  // `/` is escaped (`[^\/]`). Here it is read as a JavaScript RegExp, where the
+  // class has to keep refusing a `/` all the same.
+  it("keeps a role or session segment from spanning a slash", () => {
+    const withArn = (event: CloudTrailEvent, arn: string): CloudTrailEvent => ({
+      ...event,
+      userIdentity: { ...event.userIdentity, arn },
+    });
+    const sessionOf = (arn: string) =>
+      withArn(federatedDescribeInstances, `arn:aws:sts::${ACCOUNT}:${arn}`);
+    const anySession = {
+      ...federatedQuery,
+      identity: { kind: "assumed-role", roleName: "P0GrantPool" },
+    } as const;
+
+    // A role with any session: one segment after the role, in any case.
+    expect(
+      eventMatches(
+        anySession,
+        sessionOf("assumed-role/P0GrantPool/okta-session-81"),
+        window
+      )
+    ).toBe(true);
+    expect(
+      eventMatches(
+        anySession,
+        sessionOf("assumed-role/p0grantpool/Okta-Session-81"),
+        window
+      )
+    ).toBe(true);
+    expect(
+      eventMatches(
+        anySession,
+        sessionOf("assumed-role/P0GrantPool/okta/session-81"),
+        window
+      )
+    ).toBe(false);
+
+    // A source identity with its role: the same session segment.
+    expect(
+      eventMatches(
+        federatedQuery,
+        sessionOf("assumed-role/P0GrantPool/okta/session-81"),
+        window
+      )
+    ).toBe(false);
+
+    // A role pattern with `*`: the wildcard stays within the role's segment.
+    expect(
+      eventMatches(
+        idcQuery,
+        withArn(
+          idcGetObject,
+          `arn:aws:sts::${ACCOUNT}:assumed-role/AWSReservedSSO_P0Grant_7f3a9c_x/y/alice@example.com`
+        ),
+        window
+      )
+    ).toBe(false);
+  });
+
   it("matches an IAM user by name and account", () => {
     expect(eventMatches(iamUserQuery, iamUserCreateKey, window)).toBe(true);
     expect(eventMatches(iamUserQuery, idcGetObject, window)).toBe(false);
