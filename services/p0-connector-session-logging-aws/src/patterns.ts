@@ -10,7 +10,9 @@ export const escapeRegex = (value: string) =>
 /**
  * The regular expression source for an IAM-style pattern: `*` is any run of
  * characters, `?` any one character, and everything else is literal.
- * `wildcard` replaces `*`, for a segment that mustn't cross a `/`.
+ * `wildcard` replaces `*`, for a segment that mustn't cross a `/`. In a Logs
+ * Insights `/…/` literal, write any `/` in `wildcard`, a character class
+ * included, as `\/`.
  */
 export const globSource = (pattern: string, wildcard = ".*") =>
   pattern

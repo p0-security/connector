@@ -1,3 +1,4 @@
+import type { CloudTrailLogQuery } from "@p0security/connector-core";
 import { ConnectorError } from "@p0security/connector-core";
 import { describe, expect, it } from "vitest";
 
@@ -16,7 +17,7 @@ describe("composeInsightsQuery", () => {
       [
         "fields @timestamp, @message",
         `| filter recipientAccountId = "${ACCOUNT}"`,
-        `| filter userIdentity.arn =~ /(?i)^arn:aws[a-z-]*:sts::${ACCOUNT}:assumed-role\\/AWSReservedSSO_P0Grant_7f3a9c_[^/]*\\/alice@example\\.com$/`,
+        `| filter userIdentity.arn =~ /(?i)^arn:aws[a-z-]*:sts::${ACCOUNT}:assumed-role\\/AWSReservedSSO_P0Grant_7f3a9c_[^\\/]*\\/alice@example\\.com$/`,
         '| filter eventSource in ["s3.amazonaws.com"]',
         "| limit 10000",
       ].join("\n")
@@ -29,7 +30,7 @@ describe("composeInsightsQuery", () => {
       identity: { kind: "assumed-role", roleName: "P0Role.v2" },
       actions: undefined,
     });
-    expect(query).toContain(`assumed-role\\/P0Role\\.v2\\/[^/]+$/`);
+    expect(query).toContain(`assumed-role\\/P0Role\\.v2\\/[^\\/]+$/`);
     expect(query).not.toContain("eventSource");
   });
 
@@ -38,7 +39,7 @@ describe("composeInsightsQuery", () => {
     expect(query).toContain(
       'userIdentity.sessionContext.sourceIdentity = "bob@example.com"'
     );
-    expect(query).toContain(`assumed-role\\/P0GrantPool\\/[^/]+$/`);
+    expect(query).toContain(`assumed-role\\/P0GrantPool\\/[^\\/]+$/`);
     expect(query).toContain('eventSource in ["ec2.amazonaws.com"]');
   });
 
@@ -79,6 +80,58 @@ describe("composeInsightsQuery", () => {
         },
       })
     ).toContain("\\/r\\/x\\/\\.\\*$/");
+  });
+});
+
+/**
+ * The regex literals of a query's `=~` filters, delimiters excluded. Logs
+ * Insights ends a literal at the first unescaped `/`, character class or not.
+ */
+const regexLiterals = (query: string) =>
+  query.split("\n").flatMap((line): { body: string; rest?: string }[] => {
+    const start = line.indexOf("=~ /");
+    if (start < 0) return [];
+    const body = line.slice(start + 4);
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === "\\") i++;
+      else if (body[i] === "/")
+        return [{ body: body.slice(0, i), rest: body.slice(i + 1) }];
+    }
+    return [{ body }];
+  });
+
+describe("composeInsightsQuery regex literals", () => {
+  const identities: CloudTrailLogQuery["identity"][] = [
+    { kind: "assumed-role", roleName: "P0Role/x", sessionName: "a/b" },
+    { kind: "assumed-role", roleName: "P0Role" },
+    {
+      kind: "assumed-role",
+      roleNamePattern: "AWSReservedSSO_*/?",
+      sessionName: "s",
+    },
+    { kind: "assumed-role", roleNamePattern: "P0*" },
+    {
+      kind: "source-identity",
+      roleName: "Billing/x",
+      value: "bob@example.com",
+    },
+    { kind: "source-identity", value: "bob@example.com" },
+  ];
+
+  it.each(identities)(
+    "holds no unescaped / inside the literal: %o",
+    (identity) => {
+      const query = composeInsightsQuery({ ...idcQuery, identity });
+      for (const { body, rest } of regexLiterals(query)) {
+        // The first unescaped `/` is the closing delimiter, the line's last.
+        expect(rest).toBe("");
+        expect(body.endsWith("$")).toBe(true);
+      }
+    }
+  );
+
+  it("scans for the closing delimiter the way Logs Insights does", () => {
+    expect(regexLiterals("| filter a =~ /(?i)^x[^/]+$/")[0]?.rest).toBe("]+$/");
   });
 });
 
