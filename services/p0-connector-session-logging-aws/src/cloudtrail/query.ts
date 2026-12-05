@@ -16,6 +16,13 @@ import { pushdownEventSources } from "./services.ts";
 const PARTITION = "aws[a-z-]*";
 
 /**
+ * Any character but `/`, for an ARN segment. The `/` is escaped because a
+ * Logs Insights regex literal ends at the first unescaped `/`, even inside a
+ * character class: a bare `[^/]` is a `MalformedQueryException`.
+ */
+const NOT_SLASH = "[^\\/]";
+
+/**
  * The pattern a role session's `userIdentity.arn` must match, as regex
  * source without delimiters, or undefined when the identity isn't a role
  * session matched on its ARN. Role and session names are matched
@@ -31,17 +38,20 @@ export const sessionArnSource = (
       const role =
         identity.roleName !== undefined
           ? escapeRegex(assertQuerySafe(identity.roleName))
-          : globSource(assertQuerySafe(identity.roleNamePattern!), "[^/]*");
+          : globSource(
+              assertQuerySafe(identity.roleNamePattern!),
+              `${NOT_SLASH}*`
+            );
       const session =
         identity.sessionName !== undefined
           ? escapeRegex(assertQuerySafe(identity.sessionName))
-          : "[^/]+";
+          : `${NOT_SLASH}+`;
       return `${prefix}${role}\\/${session}$`;
     }
     case "source-identity":
       return identity.roleName === undefined
         ? undefined
-        : `${prefix}${escapeRegex(assertQuerySafe(identity.roleName))}\\/[^/]+$`;
+        : `${prefix}${escapeRegex(assertQuerySafe(identity.roleName))}\\/${NOT_SLASH}+$`;
     case "iam-user":
       return undefined;
   }
