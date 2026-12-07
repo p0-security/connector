@@ -11,7 +11,10 @@ vi.mock("../../clouds/aws-rds.ts", () => ({
   },
 }));
 
-const validation = () => router(t).createCaller({ logger: createLogger() });
+const logger = createLogger();
+logger.level = "silent";
+
+const validation = () => router(t).createCaller({ logger });
 
 describe("install validation", () => {
   it("refuses an input with no target", async () => {
@@ -28,6 +31,19 @@ describe("install validation", () => {
   it("fails at manager_secret when the secret can't be read", async () => {
     await expect(validation().get({ target })).rejects.toThrow(
       "could not read the manager secret"
+    );
+  });
+
+  it("logs only the failed manager_secret check's message", async () => {
+    vi.spyOn(logger, "child").mockReturnValue(logger);
+    const warn = vi.spyOn(logger, "warn");
+
+    await expect(validation().get({ target })).rejects.toThrow(
+      "could not read the manager secret"
+    );
+    expect(warn).toHaveBeenCalledWith(
+      { reason: "secret unreadable" },
+      "install check failed at manager_secret"
     );
   });
 

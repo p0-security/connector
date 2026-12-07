@@ -41,7 +41,14 @@ export const router = (t: AnyConnectorTRPCInstance) => {
         let username: string;
         try {
           ({ username } = await readManagerCredential(managerSecret, host));
-        } catch {
+        } catch (error) {
+          // Only the message, which names the failed check and never holds
+          // the secret's value, so support can tell a host mismatch from a
+          // secret that isn't JSON without a cause ever reaching the log.
+          logger.warn(
+            { reason: error instanceof Error ? error.message : "unknown" },
+            "install check failed at manager_secret"
+          );
           throw failedAt("manager_secret", host, {
             type: "unknown",
             message:
