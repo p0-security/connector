@@ -12,7 +12,6 @@ export const t = newConnectorTRPC();
 export const router = t.router;
 export const baseProcedure = t.procedure;
 
-// Lets P0 look up the instance's hostname with the connector's own sqladmin access, so P0's service account needs no Cloud SQL permission.
 const installRouter = router({ hostname: hostnameRouter(t) });
 
 export const connectorRouter = newConnectorRouter("cloudsql" as const, t, {

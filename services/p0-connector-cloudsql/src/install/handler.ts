@@ -33,10 +33,10 @@ export const toCloudSqlHostname = (instance: DatabaseInstance) => {
     ?.ipAddress;
 };
 
-export const fetchCloudSqlHostname = async ({
-  projectId,
-  instanceId,
-}: HostnameInput): Promise<CloudSqlHostname> => {
+export const fetchCloudSqlHostname = async (
+  input: HostnameInput
+): Promise<CloudSqlHostname> => {
+  const { projectId, instanceId } = input;
   const clients = await loadClients();
   const instance = await clients.sqladmin.instances
     .get({ project: projectId, instance: instanceId })
