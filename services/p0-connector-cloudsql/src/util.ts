@@ -2,6 +2,7 @@ import {
   ConnectorError,
   type ConnectorErrorType,
   connectorErrorTypeForHttpStatus,
+  errorMessage,
 } from "@p0security/connector-core";
 import { GaxiosError } from "gaxios";
 
@@ -17,7 +18,7 @@ export const mapMemberVerificationError = (error: unknown): ConnectorError => {
   if (type === "validate") {
     return new ConnectorError({
       type: "validation_error",
-      message: error instanceof Error ? error.message : String(error),
+      message: errorMessage(error),
       payload: {},
       cause: error,
     });
@@ -95,10 +96,9 @@ export const toSqlAdminError = (
       : (SQL_ADMIN_ERROR_TYPE[httpStatus] ??
         connectorErrorTypeForHttpStatus(httpStatus));
   const status = httpStatus === undefined ? "" : ` (${httpStatus})`;
-  const reason = error instanceof Error ? error.message : String(error);
   return new ConnectorError({
     type,
-    message: `CloudSQL API request failed for ${subject}${status}: ${reason}`,
+    message: `CloudSQL API request failed for ${subject}${status}: ${errorMessage(error)}`,
     payload:
       httpStatus === undefined ? payload : { ...payload, status: httpStatus },
     cause: error,
