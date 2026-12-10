@@ -2,6 +2,7 @@ import {
   ConnectorError,
   type ConnectorErrorType,
   connectorErrorTypeForHttpStatus,
+  errorMessage,
 } from "@p0security/connector-core";
 import { GaxiosError } from "gaxios";
 
@@ -17,7 +18,7 @@ export const mapMemberVerificationError = (error: unknown): ConnectorError => {
   if (type === "validate") {
     return new ConnectorError({
       type: "validation_error",
-      message: error instanceof Error ? error.message : String(error),
+      message: errorMessage(error),
       payload: {},
       cause: error,
     });
@@ -67,11 +68,22 @@ const SQL_ADMIN_ERROR_TYPE: Record<number, ConnectorErrorType> = {
 /**
  * Maps a SQL Admin API failure to a categorized {@link ConnectorError} so the
  * control plane gets an actionable type rather than an opaque 500.
+ */
+export const mapSqlAdminError = (error: unknown, email: string) =>
+  toSqlAdminError(error, `user '${email}'`, { email });
+
+/**
+ * Maps a SQL Admin API failure on `subject` to a categorized
+ * {@link ConnectorError}.
  *
  * The status and the API's own message go in the error, because the control
  * plane only sees the error the connector sends back, not its `cause`.
  */
-export const mapSqlAdminError = (error: unknown, email: string) => {
+export const toSqlAdminError = (
+  error: unknown,
+  subject: string,
+  payload: Record<string, string>
+) => {
   const gaxiosError = error instanceof GaxiosError ? error : undefined;
   // Categorize off the HTTP status, not `error.code`: gaxios sets `code` to a
   // system string (e.g. "ECONNRESET") for transport failures. A missing status
@@ -84,12 +96,11 @@ export const mapSqlAdminError = (error: unknown, email: string) => {
       : (SQL_ADMIN_ERROR_TYPE[httpStatus] ??
         connectorErrorTypeForHttpStatus(httpStatus));
   const status = httpStatus === undefined ? "" : ` (${httpStatus})`;
-  const reason = error instanceof Error ? error.message : String(error);
   return new ConnectorError({
     type,
-    message: `CloudSQL API request failed for user '${email}'${status}: ${reason}`,
+    message: `CloudSQL API request failed for ${subject}${status}: ${errorMessage(error)}`,
     payload:
-      httpStatus === undefined ? { email } : { email, status: httpStatus },
+      httpStatus === undefined ? payload : { ...payload, status: httpStatus },
     cause: error,
   });
 };
