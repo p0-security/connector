@@ -1,8 +1,11 @@
 import {
   ConnectorError,
   type ConnectorErrorOptions,
+  createLogger,
 } from "@p0security/connector-core";
 import { z } from "zod";
+
+const logger = createLogger();
 
 type Failure = Pick<ConnectorErrorOptions, "message" | "type">;
 
@@ -24,11 +27,21 @@ const UNTRUSTED_CERTIFICATE: Failure = {
     "The connector could not verify PostgreSQL's TLS certificate for the target's host. Use the instance's or cluster's own RDS endpoint, which the RDS certificate covers, not a proxy, load balancer or other DNS name.",
 };
 
-const UNKNOWN: Failure = {
+const INTERNAL: Failure = {
   type: "unknown",
   message:
-    "PostgreSQL refused the operation for a reason the connector does not know. Contact P0 support.",
+    "The connector failed with an internal error before PostgreSQL answered. Contact P0 support.",
 };
+
+const unmappedSqlState = (sqlState: string): Failure => ({
+  type: "unknown",
+  message: `PostgreSQL refused the operation with SQLSTATE ${sqlState}, which the connector does not map. Look up the code in the PostgreSQL error codes appendix, or contact P0 support.`,
+});
+
+const unmappedCode = (code: string): Failure => ({
+  type: "unknown",
+  message: `The PostgreSQL driver failed with the code ${code}, which the connector does not map. Contact P0 support.`,
+});
 
 /**
  * What each PostgreSQL failure means to P0, by SQLSTATE, or else by SQLSTATE
@@ -86,42 +99,92 @@ const NETWORK_CODE =
  * `ERR_TLS_CERT_ALTNAME_INVALID`. */
 const CERTIFICATE_CODE = /^(ERR_TLS_|CERT_|UNABLE_TO_|DEPTH_ZERO_)|_CERT/;
 
-/** The SQLSTATE of an error the server answered with, or undefined. */
-export const sqlStateOf = (error: unknown): string | undefined =>
-  serverError.safeParse(error).data?.code;
-
 const codedError = z.object({ code: z.string() });
+
+/** pg's own errors for a connection that dropped or timed out. They carry no
+ * code, so only the message tells them apart. */
+const CONNECTION_LOST =
+  /^(Connection terminated unexpectedly|timeout expired|Query read timeout|Client has encountered a connection error and is not queryable)$/;
 
 /** knex's error when no connection came free in time. */
 const poolTimeout = z.object({ name: z.literal("KnexTimeoutError") });
 
 /**
- * Maps what the driver threw to the error P0 shows, without its cause. The
- * driver's message quotes the statement, which is not for end users, so only
- * the SQLSTATE or the error's code is kept, in the payload.
+ * Maps what PostgreSQL or its driver threw to the error P0 shows, without its
+ * cause. The driver's message quotes the statement, which is not for end
+ * users, so only the SQLSTATE or the error's code is kept, in the payload.
  *
  * An error without a SQLSTATE never got an answer from the server. A network
- * or TLS failure, or a connection that never came free, is unavailable.
- * Anything else, such as a bug in the connector, is unknown.
+ * or TLS failure, a dropped connection, or a connection that never came
+ * free, is unavailable. Any
+ * other error, such as a bug, maps to undefined.
  */
-export const toConnectorError = (error: unknown): ConnectorError => {
+const mapPostgresError = (error: unknown): ConnectorError | undefined => {
   if (error instanceof ConnectorError) return error;
-  const sqlState = sqlStateOf(error);
+  const sqlState = serverError.safeParse(error).data?.code;
   if (sqlState !== undefined) {
     const failure =
-      FAILURES[sqlState] ?? FAILURES[sqlState.slice(0, 2)] ?? UNKNOWN;
+      FAILURES[sqlState] ??
+      FAILURES[sqlState.slice(0, 2)] ??
+      unmappedSqlState(sqlState);
     return new ConnectorError({ ...failure, payload: { sqlState } });
   }
-  if (poolTimeout.safeParse(error).success) {
+  if (
+    poolTimeout.safeParse(error).success ||
+    (error instanceof Error && CONNECTION_LOST.test(error.message))
+  ) {
     return new ConnectorError({ ...UNAVAILABLE, payload: {} });
   }
   const coded = codedError.safeParse(error);
-  if (!coded.success) return new ConnectorError({ ...UNKNOWN, payload: {} });
+  if (!coded.success) return undefined;
   const { code } = coded.data;
   const failure = NETWORK_CODE.test(code)
     ? UNAVAILABLE
     : CERTIFICATE_CODE.test(code)
       ? UNTRUSTED_CERTIFICATE
-      : UNKNOWN;
+      : unmappedCode(code);
   return new ConnectorError({ ...failure, payload: { code } });
+};
+
+/** Like {@link callPostgres}, but types a bug too, as an internal error. */
+export const toConnectorError = (error: unknown): ConnectorError =>
+  mapPostgresError(error) ?? new ConnectorError({ ...INTERNAL, payload: {} });
+
+/**
+ * The error's stack frames, without the header that repeats its name and
+ * message: the driver's message can quote the statement, on any of its
+ * lines. A stack that does not start with that exact header is not logged.
+ */
+const stackFrames = (error: unknown) => {
+  if (!(error instanceof Error) || error.stack === undefined) return undefined;
+  const header = String(error);
+  return error.stack.startsWith(header)
+    ? error.stack.slice(header.length).replace(/^\n/, "")
+    : undefined;
+};
+
+/**
+ * Runs PostgreSQL calls, mapping any failure through {@link mapPostgresError}.
+ * Every error inside it comes from PostgreSQL, so a network failure means
+ * PostgreSQL is unreachable.
+ */
+export const callPostgres = async <T>(fn: () => Promise<T>): Promise<T> => {
+  try {
+    return await fn();
+  } catch (error) {
+    const failure = mapPostgresError(error);
+    if (failure === undefined) throw error;
+    if (failure !== error && failure.data.type === "unknown") {
+      // The typed error has no cause, so this is the only trace
+      logger.error(
+        {
+          ...failure.data.payload,
+          errorName: error instanceof Error ? error.name : typeof error,
+          stack: stackFrames(error),
+        },
+        "PostgreSQL call failed for a reason the connector does not map"
+      );
+    }
+    throw failure;
+  }
 };

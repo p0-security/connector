@@ -41,11 +41,13 @@ export const router = (t: AnyConnectorTRPCInstance) => {
         let username: string;
         try {
           ({ username } = await readManagerCredential(managerSecret, host));
-        } catch {
+        } catch (error) {
+          if (error instanceof ConnectorError) {
+            throw failedAt("manager_secret", host, error.data);
+          }
           throw failedAt("manager_secret", host, {
             type: "unknown",
-            message:
-              "The connector could not read the manager secret, its value is not a JSON object with a username, a password and a host, or its host is not the target's.",
+            message: "The connector could not read the manager secret.",
             payload: {},
           });
         }

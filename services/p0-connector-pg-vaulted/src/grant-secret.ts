@@ -1,13 +1,17 @@
+import { ConnectorError, createLogger } from "@p0security/connector-core";
 import {
   SecretAlreadyExistsError,
   type SecretManagerClient,
   SecretNotFoundError,
   type SecretRef,
+  UnauthorizedError,
 } from "@p0security/connector-secret-manager-client";
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 
 import type { PgRequestContext } from "./accesses/common/definition.ts";
 import { ident } from "./sql/identifier.ts";
+
+const logger = createLogger();
 
 /** PostgreSQL's own default for `scram_iterations`. */
 const SCRAM_ITERATIONS = 4096;
@@ -44,6 +48,41 @@ export const grantSecretRef = (
   return `${context.grantSecretPrefix}/${username}` as SecretRef;
 };
 
+// What the connector's identity needs on the grant secret, for each call
+const GRANT_SECRET_PERMISSIONS = {
+  read: "secretsmanager:DescribeSecret",
+  write:
+    "secretsmanager:CreateSecret, secretsmanager:DescribeSecret and secretsmanager:PutSecretValue, and kms:GenerateDataKey on its KMS key if it uses a customer-managed key",
+  delete: "secretsmanager:DeleteSecret",
+};
+
+/**
+ * Maps a refused Secrets Manager call on the grant secret `ref`. Any other
+ * error is returned as is, so a bug stays a bug.
+ */
+const toGrantSecretError = (
+  error: unknown,
+  ref: SecretRef,
+  action: keyof typeof GRANT_SECRET_PERMISSIONS
+): unknown => {
+  if (!(error instanceof UnauthorizedError)) return error;
+  // A missing permission and bad credentials both arrive here: only the
+  // cause's name tells them apart
+  logger.warn(
+    {
+      secret: ref,
+      action,
+      reason: error.cause instanceof Error ? error.cause.name : undefined,
+    },
+    "grant secret call refused"
+  );
+  return new ConnectorError({
+    type: "insufficient_privileges",
+    message: `The connector may not ${action} the grant secret ${ref}. Grant the connector's identity ${GRANT_SECRET_PERMISSIONS[action]} on that secret.`,
+    payload: { secret: ref },
+  });
+};
+
 export const hasGrantSecret = async (
   secrets: SecretManagerClient,
   ref: SecretRef
@@ -53,7 +92,7 @@ export const hasGrantSecret = async (
     return true;
   } catch (error) {
     if (error instanceof SecretNotFoundError) return false;
-    throw error;
+    throw toGrantSecretError(error, ref, "read");
   }
 };
 
@@ -92,7 +131,9 @@ export const writeGrantSecret = async (
       return;
     } catch (error) {
       const delayMs = delaysMs[attempt];
-      if (delayMs === undefined || !isPendingDeletion(error)) throw error;
+      if (delayMs === undefined || !isPendingDeletion(error)) {
+        throw toGrantSecretError(error, ref, "write");
+      }
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
@@ -103,6 +144,8 @@ export const deleteGrantSecret = async (
   ref: SecretRef
 ): Promise<void> => {
   await secrets.deleteSecret({ ref }).catch((error: unknown) => {
-    if (!(error instanceof SecretNotFoundError)) throw error;
+    if (!(error instanceof SecretNotFoundError)) {
+      throw toGrantSecretError(error, ref, "delete");
+    }
   });
 };

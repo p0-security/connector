@@ -3,6 +3,7 @@ import {
   SecretAlreadyExistsError,
   SecretNotFoundError,
   type SecretRef,
+  UnauthorizedError,
   type VersionMetadata,
 } from "@p0security/connector-secret-manager-client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -562,5 +563,69 @@ describe("Postgres revoke retries", () => {
       expect.stringContaining("pg_terminate_backend"),
       'DROP ROLE IF EXISTS "p0_alice"',
     ]);
+  });
+});
+
+describe("Postgres upstream failures", () => {
+  const unreachable = () =>
+    Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:5432"), {
+      code: "ECONNREFUSED",
+    });
+
+  it.each([
+    ["a grant", () => client.provisionUser({ userBody: "p0_alice", context })],
+    [
+      "a revoke",
+      () => client.deleteAccessResource({ resourceId: "p0_role", context }),
+    ],
+    [
+      "a list",
+      () => client.list({ query: { type: "role", context: context.db } }),
+    ],
+  ])(
+    "maps an unreachable database in %s to upstream_unavailable",
+    async (_, call) => {
+      raw.mockRejectedValue(unreachable());
+      await expect(call()).rejects.toMatchObject({
+        data: { type: "upstream_unavailable" },
+      });
+    }
+  );
+
+  it.each([
+    ["28P01", "insufficient_privileges"],
+    ["3D000", "object_not_found"],
+  ])("maps a list that fails with %s to %s", async (sqlState, type) => {
+    raw.mockRejectedValue(serverError(sqlState));
+    await expect(
+      client.list({ query: { type: "role", context: context.db } })
+    ).rejects.toMatchObject({ data: { type, payload: { sqlState } } });
+  });
+
+  it("keeps the statement out of the response", async () => {
+    raw.mockRejectedValue(
+      Object.assign(new Error("ALTER ROLE \"p0_alice\" PASSWORD 'SCRAM'"), {
+        code: "42501",
+        severity: "ERROR",
+      })
+    );
+    const error = await client
+      .provisionUser({ userBody: "p0_alice", context })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ConnectorError);
+    expect(JSON.stringify(error)).not.toContain("ALTER ROLE");
+    expect((error as Error).message).not.toContain("ALTER ROLE");
+  });
+
+  it("names the grant secret the connector may not write", async () => {
+    secrets.createSecret.mockRejectedValueOnce(new UnauthorizedError("aws"));
+    await expect(
+      client.provisionUser({ userBody: "p0_alice", context })
+    ).rejects.toMatchObject({
+      data: {
+        type: "insufficient_privileges",
+        message: expect.stringContaining(ALICE_SECRET),
+      },
+    });
   });
 });

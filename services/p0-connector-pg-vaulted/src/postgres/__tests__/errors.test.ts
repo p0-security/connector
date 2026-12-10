@@ -1,7 +1,18 @@
+import type * as Core from "@p0security/connector-core";
 import { ConnectorError } from "@p0security/connector-core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { toConnectorError } from "../errors.ts";
+import { callPostgres, toConnectorError } from "../errors.ts";
+
+const logError = vi.hoisted(() => vi.fn());
+
+vi.mock("@p0security/connector-core", async (importOriginal) => {
+  const core = await importOriginal<typeof Core>();
+  return {
+    ...core,
+    createLogger: () => Object.assign(core.createLogger(), { error: logError }),
+  };
+});
 
 const serverError = (code: string) =>
   Object.assign(new Error('permission denied: "SELECT secret"'), {
@@ -32,7 +43,7 @@ describe("toConnectorError", () => {
     ["ERR_TLS_CERT_ALTNAME_INVALID", "upstream_unavailable", "certificate"],
     ["SELF_SIGNED_CERT_IN_CHAIN", "upstream_unavailable", "certificate"],
     ["CERT_HAS_EXPIRED", "upstream_unavailable", "certificate"],
-    ["FORBIDDEN", "unknown", "does not know"],
+    ["FORBIDDEN", "unknown", "does not map"],
   ])("maps the code %s to %s", (code, type, message) => {
     const { data } = toConnectorError(codedError(code));
     expect(data.type).toBe(type);
@@ -45,6 +56,17 @@ describe("toConnectorError", () => {
       name: "KnexTimeoutError",
     });
     expect(toConnectorError(timeout).data.type).toBe("upstream_unavailable");
+  });
+
+  it.each([
+    "Connection terminated unexpectedly",
+    "timeout expired",
+    "Query read timeout",
+    "Client has encountered a connection error and is not queryable",
+  ])("maps pg's %s, which has no code, to unavailable", (message) => {
+    expect(toConnectorError(new Error(message)).data.type).toBe(
+      "upstream_unavailable"
+    );
   });
 
   it("maps an error with no code to unknown", () => {
@@ -71,5 +93,31 @@ describe("toConnectorError", () => {
         "10.0.0.1"
       );
     }
+  });
+});
+
+describe("callPostgres", () => {
+  it("logs an unmapped failure's stack frames, never its message", async () => {
+    const error = Object.assign(
+      new Error(
+        "ALTER ROLE \"p0_alice\"\n    at PASSWORD 'SCRAM-SHA-256$secret'"
+      ),
+      { code: "XX000", severity: "ERROR" }
+    );
+    await expect(
+      callPostgres(async () => {
+        throw error;
+      })
+    ).rejects.toMatchObject({ data: { type: "unknown" } });
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sqlState: "XX000",
+        errorName: "Error",
+        stack: expect.stringContaining("at "),
+      }),
+      expect.any(String)
+    );
+    expect(JSON.stringify(logError.mock.calls)).not.toContain("SCRAM");
+    expect(JSON.stringify(logError.mock.calls)).not.toContain("ALTER ROLE");
   });
 });
