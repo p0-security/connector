@@ -284,6 +284,10 @@ jobs:
             dockerfile: docker/connector/azure/Dockerfile
             WORKSPACE: "@p0security/p0-connector-entra-id-ai"
             context: .
+          - image: p0-connector-sharepoint-ai-azure
+            dockerfile: docker/connector/azure/Dockerfile
+            WORKSPACE: "@p0security/p0-connector-sharepoint-ai"
+            context: .
 
     steps:
       - uses: actions/checkout@v5

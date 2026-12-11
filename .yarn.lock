@@ -3369,6 +3369,23 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@p0security/p0-connector-sharepoint-ai@workspace:services/p0-connector-sharepoint-ai":
+  version: 0.0.0-use.local
+  resolution: "@p0security/p0-connector-sharepoint-ai@workspace:services/p0-connector-sharepoint-ai"
+  dependencies:
+    "@azure/identity": "npm:^4.13.0"
+    "@microsoft/microsoft-graph-client": "npm:^3.0.7"
+    "@microsoft/microsoft-graph-types": "npm:^2.43.1"
+    "@p0security/connector-core": "workspace:^"
+    "@trivago/prettier-plugin-sort-imports": "npm:^5.2.2"
+    "@trpc/server": "npm:^11.10.0"
+    prettier: "npm:^3.6.2"
+    typescript: "npm:^5.9.2"
+    vitest: "npm:^4.0.18"
+    zod: "npm:^4.3.6"
+  languageName: unknown
+  linkType: soft
+
 "@p0security/p0-connector-snowflake-ai@workspace:services/p0-connector-snowflake-ai":
   version: 0.0.0-use.local
   resolution: "@p0security/p0-connector-snowflake-ai@workspace:services/p0-connector-snowflake-ai"
