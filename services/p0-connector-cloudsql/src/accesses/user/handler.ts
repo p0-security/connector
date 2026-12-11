@@ -4,12 +4,12 @@ import {
   newUserProvisioningRouter,
 } from "@p0security/connector-core";
 import {
-  createClients,
   gcloudServiceMetadata,
   newMemberVerifier,
 } from "@p0security/connector-gcloud-common";
 import { noop } from "lodash-es";
 
+import { loadClients } from "../../clients.ts";
 import {
   mapMemberVerificationError,
   mapSqlAdminError,
@@ -22,9 +22,8 @@ import {
 } from "./cloudsql-user.ts";
 import { iamUserType, newMember, spec } from "./definition.ts";
 
-// Created once per process and reused: GoogleAuth refreshes its own token, and
-// metadata is immutable for the process lifetime.
-const loadClients = memoizeAsync(createClients);
+// Created once per process and reused: metadata is immutable for the process
+// lifetime.
 const loadMetadata = memoizeAsync(gcloudServiceMetadata);
 
 export const router = (t: AnyConnectorTRPCInstance) =>

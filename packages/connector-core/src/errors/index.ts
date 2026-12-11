@@ -209,3 +209,7 @@ export const connectorErrorTypeForHttpStatus = (
   if (status >= 500) return "upstream_unavailable";
   return "unknown";
 };
+
+/** Returns a thrown value's message, or its string form when it isn't an `Error`. */
+export const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);

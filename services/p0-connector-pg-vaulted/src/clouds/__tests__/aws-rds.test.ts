@@ -33,7 +33,7 @@ describe("readManagerCredential", () => {
   it("refuses a secret whose host is another host", async () => {
     await expect(
       readManagerCredential(managerSecret, `other-${host}`)
-    ).rejects.toThrow("pg-vaulted's manager secret is not for this host");
+    ).rejects.toThrow("is not for the target's host");
   });
 
   it("refuses a secret with no host", async () => {
@@ -59,6 +59,6 @@ describe("fetchDbPassword", () => {
   it("refuses a secret whose username is not the request's", async () => {
     await expect(
       awsRdsConfig.fetchDbPassword({ ...target, user: "someone" })
-    ).rejects.toThrow("pg-vaulted's manager secret is not for this username");
+    ).rejects.toThrow("is not for the target's manager username");
   });
 });
