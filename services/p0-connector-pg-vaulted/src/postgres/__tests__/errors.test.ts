@@ -69,6 +69,17 @@ describe("toConnectorError", () => {
     );
   });
 
+  it("maps a connection that drops mid-statement, after knex prefixes the SQL", async () => {
+    const dropped = new Error(
+      `CREATE ROLE "p0v_x" PASSWORD 'SCRAM' - Connection terminated unexpectedly`
+    );
+    const error = await callPostgres(() => Promise.reject(dropped)).catch(
+      (e: unknown) => e
+    );
+    expect(error).toMatchObject({ data: { type: "upstream_unavailable" } });
+    expect(JSON.stringify(error)).not.toContain("SCRAM");
+  });
+
   it("maps an error with no code to unknown", () => {
     const { data } = toConnectorError(new TypeError("x is undefined"));
     expect(data.type).toBe("unknown");

@@ -102,9 +102,10 @@ const CERTIFICATE_CODE = /^(ERR_TLS_|CERT_|UNABLE_TO_|DEPTH_ZERO_)|_CERT/;
 const codedError = z.object({ code: z.string() });
 
 /** pg's own errors for a connection that dropped or timed out. They carry no
- * code, so only the message tells them apart. */
+ * code, so only the message tells them apart. knex puts `<sql> - ` before the
+ * message of an error during a statement. */
 const CONNECTION_LOST =
-  /^(Connection terminated unexpectedly|timeout expired|Query read timeout|Client has encountered a connection error and is not queryable)$/;
+  /(^| - )(Connection terminated unexpectedly|timeout expired|Query read timeout|Client has encountered a connection error and is not queryable)$/;
 
 /** knex's error when no connection came free in time. */
 const poolTimeout = z.object({ name: z.literal("KnexTimeoutError") });
