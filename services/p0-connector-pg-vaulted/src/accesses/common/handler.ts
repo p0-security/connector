@@ -4,6 +4,7 @@ import {
   type ConnectorErrorData,
   type Logger,
 } from "@p0security/connector-core";
+import type { Knex } from "knex";
 import { escapeLiteral } from "pg";
 
 import { getConfig } from "../../clouds/index.ts";
@@ -16,11 +17,18 @@ import {
   renderScramVerifier,
   writeGrantSecret,
 } from "../../grant-secret.ts";
-import { sqlStateOf, toConnectorError } from "../../postgres/errors.ts";
+import { callPostgres } from "../../postgres/errors.ts";
 import { ident } from "../../sql/identifier.ts";
 import type { PgClientParams, PgRequestContext } from "./definition.ts";
 
-export type PgClient = Awaited<ReturnType<typeof newClient>>;
+/** Runs SQL. Each call goes through {@link callPostgres}, so a PostgreSQL
+ * failure arrives as a typed {@link ConnectorError}. */
+export type PgClient = {
+  raw: <R = { rows: unknown[] }>(
+    sql: string,
+    bindings?: readonly Knex.RawBinding[]
+  ) => Promise<R>;
+};
 
 /** Whether a role with this name already exists in the database. */
 export const roleExists = async (
@@ -217,7 +225,12 @@ const dropRole = async (
   try {
     await client.raw(`DROP ROLE IF EXISTS ${quoted}`);
   } catch (error) {
-    if (sqlStateOf(error) !== "2BP01") throw error;
+    if (
+      !(error instanceof ConnectorError) ||
+      error.data.payload.sqlState !== "2BP01"
+    ) {
+      throw error;
+    }
     // A failed lookup must not hide the 2BP01: the cleanup works without the list
     const { databases, onSharedObjects } = await dependentDatabases(
       client,
@@ -247,8 +260,7 @@ const dropRole = async (
 
 /**
  * Runs `handler` with a Postgres client and a logger scoped to the request's
- * database and the supplied fields. A failure PostgreSQL answered with becomes
- * a typed {@link ConnectorError}.
+ * database and the supplied fields.
  */
 export const withMethodContext = async <O>(
   ctx: ConnectorContext,
@@ -258,27 +270,33 @@ export const withMethodContext = async <O>(
 ): Promise<O> => {
   const { host, port } = context.db;
   const logger = ctx.logger.child({ host, port, ...logFields });
-  return await withPgClient(context.db, logger, async (client) =>
-    handler({ client, logger })
-  ).catch((error: unknown) => {
-    if (sqlStateOf(error) === undefined) throw error;
-    const failure = toConnectorError(error);
-    // The error's message quotes the statement, which can hold a password verifier
-    logger.warn(failure.data.payload, "PostgreSQL refused the operation");
-    throw failure;
-  });
+  try {
+    return await withPgClient(context.db, logger, async (client) =>
+      handler({ client, logger })
+    );
+  } catch (error) {
+    // The core's log names the route only, not the target
+    if (
+      error instanceof ConnectorError &&
+      (error.data.payload.sqlState !== undefined ||
+        error.data.payload.code !== undefined)
+    ) {
+      logger.warn(error.data.payload, "PostgreSQL refused the operation");
+    }
+    throw error;
+  }
 };
 
 /**
  * Runs `handler` against a Postgres client built from `params`, closing the
- * client afterwards.
+ * client afterwards. Every statement goes through {@link callPostgres}.
  */
 export const withPgClient = async <O>(
   params: PgClientParams,
   logger: Logger,
   handler: (client: PgClient) => Promise<O>
 ): Promise<O> => {
-  const client = await newClient(
+  const knexClient = await newClient(
     {
       host: params.host,
       port: params.port,
@@ -288,11 +306,23 @@ export const withPgClient = async <O>(
     },
     params.cloud
   );
+  const client: PgClient = {
+    raw: <R>(sql: string, bindings?: readonly Knex.RawBinding[]) =>
+      callPostgres<R>(async () => {
+        // With bindings, knex reads each `?` as a placeholder, so a call
+        // without them passes none. Unannotated, knex types the result `any`.
+        const pending =
+          bindings === undefined
+            ? knexClient.raw(sql)
+            : knexClient.raw(sql, bindings);
+        return await pending;
+      }),
+  };
 
   try {
     return await handler(client);
   } finally {
-    await client
+    await knexClient
       .destroy()
       .catch((error) =>
         logger.error({ error }, "failed to close Postgres client")
