@@ -1805,6 +1805,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@babel/runtime@npm:^7.12.5":
+  version: 7.29.17
+  resolution: "@babel/runtime@npm:7.29.17"
+  checksum: 10c0/c56bdfd05d0316cc801f289dcae66d610e27993c5fc79f37e94d2a99c3b43312473fdc7e9f595b6e1201eb5d7398c8c614bd3bb7ff8c696ab0b5c7ecbeebcab2
+  languageName: node
+  linkType: hard
+
 "@babel/template@npm:^7.29.7":
   version: 7.29.7
   resolution: "@babel/template@npm:7.29.7"
@@ -2478,6 +2485,32 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@microsoft/microsoft-graph-client@npm:^3.0.7":
+  version: 3.1.0
+  resolution: "@microsoft/microsoft-graph-client@npm:3.1.0"
+  dependencies:
+    "@babel/runtime": "npm:^7.12.5"
+    tslib: "npm:^2.2.0"
+  peerDependenciesMeta:
+    "@azure/identity":
+      optional: true
+    "@azure/msal-browser":
+      optional: true
+    buffer:
+      optional: true
+    stream-browserify:
+      optional: true
+  checksum: 10c0/ff9245b83185b3e9dbea5780d3e87e03ceb930a1fda7e381810b877adcee3959df8752b593ca98431d067de7cb98ec1d69052271e8b2ad98523775b715b34e93
+  languageName: node
+  linkType: hard
+
+"@microsoft/microsoft-graph-types@npm:^2.43.1":
+  version: 2.43.1
+  resolution: "@microsoft/microsoft-graph-types@npm:2.43.1"
+  checksum: 10c0/781134ab9f9b10e22e2fdd56150c8fce2af8615d1b718854ea9799c5011e0f1706cae5cbd1d8bb4520c470e6a1ec128df0ee5a704fa5a6b3b6a5c67cbb672112
+  languageName: node
+  linkType: hard
+
 "@napi-rs/lzma-linux-x64-gnu@npm:1.5.1":
   version: 1.5.1
   resolution: "@napi-rs/lzma-linux-x64-gnu@npm:1.5.1"
@@ -2809,6 +2842,23 @@ __metadata:
     zod: "npm:^4.3.6"
   bin:
     p0-connector-docker: ./dist/run.js
+  languageName: unknown
+  linkType: soft
+
+"@p0security/p0-connector-entra-id-ai@workspace:services/p0-connector-entra-id-ai":
+  version: 0.0.0-use.local
+  resolution: "@p0security/p0-connector-entra-id-ai@workspace:services/p0-connector-entra-id-ai"
+  dependencies:
+    "@azure/identity": "npm:^4.13.0"
+    "@microsoft/microsoft-graph-client": "npm:^3.0.7"
+    "@microsoft/microsoft-graph-types": "npm:^2.43.1"
+    "@p0security/connector-core": "workspace:^"
+    "@trivago/prettier-plugin-sort-imports": "npm:^5.2.2"
+    "@trpc/server": "npm:^11.10.0"
+    prettier: "npm:^3.6.2"
+    typescript: "npm:^5.9.2"
+    vitest: "npm:^4.0.18"
+    zod: "npm:^4.3.6"
   languageName: unknown
   linkType: soft
 
