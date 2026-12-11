@@ -154,10 +154,6 @@ jobs:
             dockerfile: docker/connector/cloud-run/Dockerfile
             WORKSPACE: "@p0security/p0-connector-looker-ai"
             context: .
-          - image: p0-connector-github-repositories
-            dockerfile: docker/connector/lambda/Dockerfile
-            WORKSPACE: "@p0security/p0-connector-github-repositories"
-            context: .
           - image: p0-connector-github
             dockerfile: docker/connector/lambda/Dockerfile
             WORKSPACE: "@p0security/p0-connector-github"
