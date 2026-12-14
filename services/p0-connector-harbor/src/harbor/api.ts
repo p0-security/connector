@@ -101,7 +101,7 @@ export const isStatus = (error: unknown, status: number): boolean =>
  * `/members`. The input schemas refuse them already. This refuses them again
  * where it matters.
  *
- * Copied from services/p0-connector-github-repositories/src/github/api.ts,
+ * Copied from services/p0-connector-github/src/github/api.ts,
  * with one difference: it refuses an empty segment too, which would make
  * `/projects//members`. Exported for its tests.
  */
