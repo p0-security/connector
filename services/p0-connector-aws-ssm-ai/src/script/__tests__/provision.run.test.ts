@@ -1089,9 +1089,9 @@ describe.skipIf(!BASH_VERSION)(
         Buffer.from(command, "utf8").toString("base64");
 
       /** The options `command_options` gives, without the result line. */
-      const optionsFor = (runAs: string, command: string) => {
+      const optionsFor = (runAs: string, ...commands: string[]) => {
         const run = runFunctions(
-          `command_options ${quoteShellWord(runAs)} ${encode(command)}`
+          `command_options ${quoteShellWord(runAs)} ${quoteShellWord(commands.map(encode).join(","))}`
         );
         expect(run.status).toBe(0);
         return run.stdout.slice(0, -`${RESULT_LINES.ok}\n`.length);
@@ -1121,7 +1121,7 @@ describe.skipIf(!BASH_VERSION)(
        * command with no limit, which macOS lacks. Neither checks what the
        * real ones do on an instance. The agent sends `echo pwned`.
        */
-      const signIn = (line: string, home: string) => {
+      const signIn = (line: string, home: string, original = "echo pwned") => {
         writeFileSync(
           join(dir, "sudo"),
           `#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n`,
@@ -1138,7 +1138,7 @@ describe.skipIf(!BASH_VERSION)(
           env: {
             PATH: `${dir}:/usr/bin:/bin`,
             HOME: home,
-            SSH_ORIGINAL_COMMAND: "echo pwned",
+            SSH_ORIGINAL_COMMAND: original,
           },
         });
       };
@@ -1220,6 +1220,159 @@ describe.skipIf(!BASH_VERSION)(
         );
       });
 
+      describe("a list of commands", () => {
+        const LIST = [
+          "echo first",
+          `echo "it's" '$HOME'; echo \`id -u\` $(echo sub)`,
+          "echo multi\necho line\n\n",
+          "exit 7",
+        ];
+
+        /** What the gateway sends for a command: its own timeout around it. */
+        const gatewayForm = (command: string, limit = 30) =>
+          `timeout -k 2 ${limit} "$SHELL" -c -- '${command.replaceAll("'", `'\\''`)}' & p=$!; wait \${p:?} 2>/dev/null; s=$?; kill -s KILL -- -$p 2>/dev/null; exit $s`;
+
+        const asApproved = (command: string) => {
+          const home = join(dir, "home");
+          mkdirSync(home, { recursive: true });
+          return runStraight(command, home);
+        };
+
+        it("writes a line of one option that sshd can read, under its length limit", () => {
+          const line = optionsFor("bob", ...LIST);
+          expect(line).not.toContain("\n");
+          expect(line.length).toBeLessThan(8192);
+          // Every quote inside command="..." is escaped.
+          const inner = line.slice(
+            line.indexOf('"') + 1,
+            line.lastIndexOf('"')
+          );
+          expect(inner.replaceAll('\\"', "")).not.toContain('"');
+          for (const command of LIST) {
+            expect(line).not.toContain(command);
+            expect(line).toContain(encode(command));
+          }
+        });
+
+        describe.each([
+          ["a run-as user", "bob"],
+          ["no run-as user", ""],
+        ])("with %s", (_name, runAs) => {
+          const line = () => optionsFor(runAs, ...LIST);
+
+          it.each(LIST)(
+            "runs the approved command %j when the agent sends it as it is",
+            (command) => {
+              const home = join(dir, "home");
+              mkdirSync(home);
+              const approved = runStraight(command, home);
+              const run = signIn(line(), home, command);
+              expect(run.stdout).toBe(approved.stdout);
+              expect(run.stderr).toBe(approved.stderr);
+              expect(run.status).toBe(approved.status);
+            }
+          );
+
+          it.each(LIST)(
+            "runs the approved command %j when the agent sends it in the gateway's timeout",
+            (command) => {
+              const home = join(dir, "home");
+              mkdirSync(home);
+              const approved = runStraight(command, home);
+              const run = signIn(line(), home, gatewayForm(command));
+              expect(run.stdout).toBe(approved.stdout);
+              expect(run.stderr).toBe(approved.stderr);
+              expect(run.status).toBe(approved.status);
+            }
+          );
+
+          it.each([
+            ["a command that isn't listed", "echo pwned"],
+            ["a listed command with another argument", "echo first now"],
+            ["a listed command with an argument less", "echo"],
+            ["a listed command and a second command", "echo first; echo pwned"],
+            ["a listed command with a trailing line break", "echo first\n"],
+            ["a listed command in another case", "ECHO first"],
+            ["no command", ""],
+            ["a base64 of a listed command", encode("echo first")],
+          ])("refuses %s, and runs nothing", (_what, original) => {
+            const home = join(dir, "home");
+            mkdirSync(home);
+            for (const sent of [original, gatewayForm(original)]) {
+              const run = signIn(line(), home, sent);
+              expect(run.status).toBe(126);
+              expect(run.stdout).toBe("");
+              expect(run.stderr).toBe(
+                "p0-ssh-ai: that command is not one P0 approved\n"
+              );
+            }
+          });
+
+          it("refuses a gateway timeout around an unlisted command, and around two", () => {
+            const home = join(dir, "home");
+            mkdirSync(home);
+            for (const sent of [
+              gatewayForm("echo pwned"),
+              gatewayForm("echo first") + "; echo pwned",
+              `echo first' & echo pwned; '`,
+              gatewayForm(`echo first' & echo pwned; '`),
+            ]) {
+              const run = signIn(line(), home, sent);
+              expect(run.status).toBe(126);
+              expect(run.stdout).not.toContain("pwned");
+            }
+          });
+        });
+
+        it("ignores a different limit in the gateway's timeout, and runs the approved limit", () => {
+          const home = join(dir, "home");
+          mkdirSync(home);
+          const run = signIn(
+            optionsFor("", ...LIST),
+            home,
+            gatewayForm("echo first", 5)
+          );
+          expect(run.stdout).toBe(asApproved("echo first").stdout);
+          expect(run.status).toBe(0);
+        });
+
+        it("hands sudo the run-as user and the same wrapper a single command gets", () => {
+          writeFileSync(
+            join(dir, "sudo"),
+            `#!/bin/bash\nprintf '[%s]\\n' "$@"\n`,
+            { mode: 0o755 }
+          );
+          const run = spawnSync(
+            "/bin/bash",
+            ["-c", commandOf(optionsFor("root", ...LIST))],
+            {
+              encoding: "utf8",
+              env: {
+                PATH: `${dir}:/usr/bin:/bin`,
+                SSH_ORIGINAL_COMMAND: LIST[3],
+              },
+            }
+          );
+          expect(run.stderr).toBe("");
+          expect(run.stdout).toBe(
+            [
+              "-n",
+              "-u",
+              "root",
+              "-H",
+              "--",
+              "/bin/bash",
+              "-c",
+              String.raw`cd && c="$(printf %s "$1" | base64 -d && echo .)" && exec timeout -k 2 50 /bin/bash -c -- "${"$"}{c%.}" </dev/null`,
+              "p0-ssh-ai",
+              encode(LIST[3] as string),
+            ]
+              .map((arg) => `[${arg}]\n`)
+              .join("")
+          );
+        });
+      });
+
       const USER = "alice-c0123456789ab-ai";
       const KEYS = `home/${USER}/.ssh/authorized_keys`;
 
@@ -1260,6 +1413,27 @@ describe.skipIf(!BASH_VERSION)(
         ]);
       });
 
+      it("writes the key line of a list as the only line", () => {
+        const list = ["echo a", "echo b; echo c"];
+        mkdirSync(join(dir, "home", USER, ".ssh"), { recursive: true });
+        writeFileSync(join(dir, KEYS), `${OTHER_KEY} planted\n`);
+        const run = runFunctions(
+          [
+            `COMMAND_HOME_BASE=${quoteShellWord(join(dir, "home"))}`,
+            "host_keys() { echo 'p0-ssh-ai-host-key: ssh-ed25519 AAAA'; }",
+            "ensure_command_user() { :; }",
+            "chown() { :; }",
+            `id() { echo 65537; }`,
+            `ensure_command_key ${USER} m1 ${quoteShellWord(KEY)} ${quoteShellWord(list.map(encode).join(","))} ''`,
+          ].join("\n")
+        );
+        expect(run.status).toBe(0);
+        expect(read(KEYS)).toBe(
+          `${optionsFor("", ...list)} ${KEY} p0-ssh-ai:m1\n`
+        );
+        expect(read(KEYS).split("\n")).toHaveLength(2);
+      });
+
       it.skipIf(!hasTool("sudo"))(
         "writes the command's key line for root (needs sudo)",
         () => {
@@ -1290,6 +1464,36 @@ describe.skipIf(!BASH_VERSION)(
         ["is empty", ""],
       ])("refuses a command that %s, as P0's bug", (_what, command) => {
         const run = runScript("ensure-command-key", USER, "m1", KEY, command);
+        expect(run.status).toBe(P0_BUG_EXIT_CODE);
+        expect(run.stderr).toBe("p0-ssh-ai: invalid command\n");
+      });
+
+      it.each([
+        ["two commands", [encode("echo a"), encode("echo b")].join(",")],
+        [
+          "20 commands",
+          Array.from({ length: 20 }, () => encode("a")).join(","),
+        ],
+      ])("takes %s", (_what, commands) => {
+        const run = runScript("ensure-command-key", USER, "m1", KEY, commands);
+        // It gets past the checks of its arguments.
+        expect(run.stderr).not.toContain("invalid");
+      });
+
+      it.each([
+        [
+          "21 commands",
+          Array.from({ length: 21 }, () => encode("a")).join(","),
+        ],
+        ["an empty command in the list", `${encode("a")},,${encode("b")}`],
+        ["a list that ends with a comma", `${encode("a")},`],
+        ["a list with a space", `${encode("a")} ${encode("b")}`],
+        [
+          "a list longer than a key line holds",
+          `${"A".repeat(2600)},${"A".repeat(2600)}`,
+        ],
+      ])("refuses %s, as P0's bug", (_what, commands) => {
+        const run = runScript("ensure-command-key", USER, "m1", KEY, commands);
         expect(run.status).toBe(P0_BUG_EXIT_CODE);
         expect(run.stderr).toBe("p0-ssh-ai: invalid command\n");
       });

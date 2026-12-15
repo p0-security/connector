@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 
 import { EXECUTION_TIMEOUT_SECONDS, commentOf } from "../../ssm/run-script.ts";
 import {
+  COMMAND_CHOOSER,
   COMMAND_MAX_BYTES,
   COMMAND_USER_PATTERN,
+  COMMAND_WRAPPER,
   HOST_KEY_PREFIX,
   MARKER_PATTERN,
   PROVISION_SCRIPT,
@@ -172,9 +174,10 @@ describe("buildProvisionScript", () => {
       user: COMMAND_USER,
       command: `echo "it's" $HOME; \`id\`\nexit 0`,
     };
-    const encoded = Buffer.from(ensureCommandKey.command, "utf8").toString(
-      "base64"
-    );
+    const encoded = Buffer.from(
+      `echo "it's" $HOME; \`id\`\nexit 0`,
+      "utf8"
+    ).toString("base64");
 
     it("sends the command in base64, before the run-as user", () => {
       expect(
@@ -185,6 +188,63 @@ describe("buildProvisionScript", () => {
       expect(linesOf(buildProvisionScript(ensureCommandKey))[1]).toBe(
         `set -- 'ensure-command-key' '${COMMAND_USER}' 'group-1' '${PUBLIC_KEY}' '${encoded}'`
       );
+    });
+
+    it("sends a list of commands as one argument, a comma between each two", () => {
+      const list = ["echo a", "echo b", `echo "c"`];
+      const joined = list
+        .map((each) => Buffer.from(each, "utf8").toString("base64"))
+        .join(",");
+      expect(
+        linesOf(
+          buildProvisionScript({
+            ...ensureCommandKey,
+            command: list,
+            runAs: "root",
+          })
+        )[1]
+      ).toBe(
+        `set -- 'ensure-command-key' '${COMMAND_USER}' 'group-1' '${PUBLIC_KEY}' '${joined}' 'root'`
+      );
+    });
+
+    it("sends a list of one as the single command, and a command listed twice once", () => {
+      const single = linesOf(buildProvisionScript(ensureCommandKey))[1];
+      expect(
+        linesOf(
+          buildProvisionScript({
+            ...ensureCommandKey,
+            command: [ensureCommandKey.command as string],
+          })
+        )[1]
+      ).toBe(single);
+      expect(
+        linesOf(
+          buildProvisionScript({
+            ...ensureCommandKey,
+            command: [
+              ensureCommandKey.command as string,
+              ensureCommandKey.command as string,
+            ],
+          })
+        )[1]
+      ).toBe(single);
+    });
+
+    it.each([
+      ["an empty list", []],
+      ["21 commands", Array.from({ length: 21 }, (_, i) => `echo ${i}`)],
+      ["a list with an empty command", ["echo a", ""]],
+      [
+        "a list too long for one key line",
+        ["x".repeat(2600), "y".repeat(2600)],
+      ],
+    ])("refuses %s as P0's own bug", (_name, command) => {
+      const data = errorOf(() =>
+        buildProvisionScript({ ...ensureCommandKey, command })
+      );
+      expect(data.type).toBe("unknown");
+      expect(data.payload).toEqual({ argument: "command" });
     });
 
     it("takes a command of 4096 bytes, counting each byte of UTF-8", () => {
@@ -350,9 +410,17 @@ describe("PROVISION_SCRIPT", () => {
   });
 
   // JavaScript reads `${` in the template, and an escaped one reaches bash
-  // with its backslash, so the text can hold neither.
+  // with its backslash, so the text can hold neither. The two snippets that
+  // a list's key line carries are plain strings, not template text, so they
+  // can hold bash's `${`.
   it("holds no ${ and no value JavaScript failed to place", () => {
-    expect(PROVISION_SCRIPT).not.toContain("${");
+    const template = PROVISION_SCRIPT.replace(COMMAND_CHOOSER, "").replace(
+      COMMAND_WRAPPER,
+      ""
+    );
+    expect(PROVISION_SCRIPT).toContain(COMMAND_CHOOSER);
+    expect(PROVISION_SCRIPT).toContain(COMMAND_WRAPPER);
+    expect(template).not.toContain("${");
     expect(PROVISION_SCRIPT).not.toContain("undefined");
     expect(PROVISION_SCRIPT).not.toContain("[object");
   });

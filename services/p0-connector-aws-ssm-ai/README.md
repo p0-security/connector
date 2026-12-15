@@ -115,13 +115,15 @@ client.
 
 ## The command access
 
-`aws-ssm-ai.accesses.command` gives a holder group a key that runs one approved command, as
+`aws-ssm-ai.accesses.command` gives a holder group a key that runs only the approved commands, as
 often as the agent likes, until the grant's revoke. It works as the session access does, with
 these differences:
 
 - The user body is `{ user, secretName, runAs?, command }`. `command` is the approved command,
-  as the agent wrote it: 1 to 4096 bytes of UTF-8 with no NUL. P0 gives each command a secret
-  of its own, so a group has one.
+  as the agent wrote it: 1 to 4096 bytes of UTF-8 with no NUL. It can also be a list of such
+  strings, which the agent chooses from, up to 20 commands and about 3.5 KB of them together
+  (the key line can't pass sshd's 8192 bytes). A string is a list of one, and a command listed
+  twice counts once. P0 gives each grant a secret of its own, so a group has one.
 - The key signs in as a Linux user of the group's own, the command user, not as `user`. The
   connector names it from `user` and the group's marker: at most 15 characters of `user`
   without `-ai`, then `-c`, 12 hex digits of the marker and `-ai`, so `alice-ai` gets
@@ -138,8 +140,18 @@ these differences:
   command that plants a setuid file can reach a later grant's access. Whoever approves the
   command sees it do that.
 
-The key line runs the approved command whatever command the agent sends, as the group's run-as
-user, or as the command user when `runAs` is blank. It ends the command after 50 seconds, the
+With one approved command, the key line runs it whatever command the agent sends, as the
+group's run-as user, or as the command user when `runAs` is blank.
+
+With a list of two or more, the key line starts a chooser, which runs as the command user and
+never runs anything the agent sent. It decodes each approved command and compares it, byte for
+byte, with the command the agent sent, either as it is or inside the gateway's
+`timeout -k 2 <n> "$SHELL" -c -- '<command>' & ...` line. On a match it runs that approved command
+the way a single command runs, as the same user and under the same limit. Anything else exits
+126 with `p0-ssh-ai: that command is not one P0 approved`, so a command that differs by one
+argument or one line break is refused on the instance, whatever the gateway does. The script
+takes the list as one argument, each command in base64 with a comma between each two, and a
+revoke removes the key and the sudoers entry as it does for one command. It ends the command after 50 seconds, the
 gateway's limit for one call, since the gateway's own `timeout` rides in the command the agent
 sends. The secret holds the same JSON.
 

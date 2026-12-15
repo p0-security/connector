@@ -108,7 +108,13 @@ export const fakeInstance = () => {
   /** Marker to the key line's user and public key. */
   const keys = new Map<
     string,
-    { user: string; publicKey: string; runAs?: string; command?: string }
+    {
+      user: string;
+      publicKey: string;
+      runAs?: string;
+      command?: string;
+      commands?: string[];
+    }
   >();
   /** Marker to the sudoers entry's user and run-as users. */
   const sudo = new Map<string, { user: string; runAs: string[] }>();
@@ -156,7 +162,12 @@ export const fakeInstance = () => {
         keys.set(marker, {
           user,
           publicKey: value,
-          command: Buffer.from(rest[0] ?? "", "base64").toString("utf8"),
+          command: Buffer.from(rest[0]?.split(",")[0] ?? "", "base64").toString(
+            "utf8"
+          ),
+          commands: (rest[0] ?? "")
+            .split(",")
+            .map((each) => Buffer.from(each, "base64").toString("utf8")),
           runAs: rest[1],
         });
         return ok(state.hostKeys.map((key) => `${HOST_KEY_PREFIX}${key}`));

@@ -25,9 +25,9 @@ export const commandUserFor = (agentUser: string, marker: string) =>
   `${agentUser.slice(0, -"-ai".length).slice(0, AGENT_PREFIX_LENGTH)}-c${marker.slice(0, MARKER_PREFIX_LENGTH)}-ai`;
 
 /**
- * The command lifecycle: the group's key runs one approved command, and
+ * The command lifecycle: the group's key runs only the approved commands, and
  * nothing else, as often as the agent likes until P0 revokes it. Whatever
- * command the agent sends, the instance runs the approved one, as the
+ * command the agent sends, the instance runs an approved one, as the
  * group's run-as user, or as the group's own command user when the run-as
  * is blank.
  *
