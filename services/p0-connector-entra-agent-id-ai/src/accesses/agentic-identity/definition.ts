@@ -32,7 +32,8 @@ const listerResponse = z
   })
   .array();
 
-/** `directoryId` is the Entra tenant the request was approved against. */
+/** `directoryId` is the Entra tenant the request was approved against. Every
+ * call checks it is the tenant this connector runs in. */
 const requestContext = z.object({
   requestId: z.string(),
   directoryId: z.string().min(1),
