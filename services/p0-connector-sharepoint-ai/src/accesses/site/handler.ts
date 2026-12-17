@@ -23,7 +23,11 @@ import { newGraphClient } from "../../graph/client.ts";
 import type { GraphErrorPayload } from "../../graph/errors.ts";
 import { callGraph } from "../../graph/errors.ts";
 import type { Wait } from "../../graph/replication.ts";
-import { untilReplicated, wait } from "../../graph/replication.ts";
+import {
+  retryWhileReplicating,
+  untilReplicated,
+  wait,
+} from "../../graph/replication.ts";
 import { getSiteKey, isGuid, isPersonalHost } from "../../ids.ts";
 import { spec } from "./definition.ts";
 
@@ -43,12 +47,14 @@ const isSettable = (role: string): role is SiteRole =>
 const newRefusal = (message: string, payload: GraphErrorPayload) =>
   new ConnectorError({ type: "validation_error", message, payload });
 
-/** Refuses a call this connector doesn't serve yet. */
-const newUnsupported = (call: string) =>
+/** Graph answers 404 both for a site that doesn't exist and for one this
+ * connector can't see. `payload.query` carries the ID, and `object_not_found`
+ * is one of the error types whose message reaches the requestor. */
+const newSiteNotFound = (requestId: string, siteId: string) =>
   new ConnectorError({
-    type: "validation_error",
-    message: `The Microsoft SharePoint (AI) connector doesn't ${call} yet.`,
-    payload: {},
+    type: "object_not_found",
+    message: `SharePoint site '${siteId}' wasn't found in this directory. Check the site ID.`,
+    payload: { requestId, query: siteId },
   });
 
 /** A OneDrive personal site, by Graph's flag, with its host and path as a
@@ -156,6 +162,42 @@ export const newSitePrimitives = (
     return identity;
   };
 
+  /** {@link findAgentIdentity}, refusing a client ID nothing has. */
+  const assertAgentIdentity = async (
+    context: RequestContext,
+    clientId: string
+  ): Promise<GranteeAgentIdentity> => {
+    const identity = await findAgentIdentity(context, clientId);
+    if (!identity) {
+      throw newRefusal(
+        `Agent identity '${clientId}' doesn't exist in this directory. Request access again so P0 creates a new one.`,
+        {
+          requestId: context.requestId,
+          query: clientId,
+        }
+      );
+    }
+    return identity;
+  };
+
+  /**
+   * Reads the site at grant time and refuses a personal one. Nothing the
+   * lister returned is trusted here.
+   */
+  const assertGrantableSite = async (requestId: string, siteId: string) => {
+    const site = await callGraph(() => api.getSite(siteId), {
+      requestId,
+      query: siteId,
+    });
+    if (!site) throw newSiteNotFound(requestId, siteId);
+    if (isPersonal(site, logger)) {
+      throw newRefusal(
+        `Site '${siteId}' is a OneDrive personal site, which P0 can't grant. Request a SharePoint site instead.`,
+        { requestId, siteId }
+      );
+    }
+  };
+
   return {
     validation: () => {
       // A client ID is a GUID and carries no namespace, so this only checks the
@@ -209,11 +251,11 @@ export const newSitePrimitives = (
     },
 
     /**
-     * Revokes: deletes the grantee's permission on the policy's site, which
-     * is how a `null` role is expressed. A revoke whose agent identity is
-     * already deleted writes nothing: it succeeds when the site holds no
-     * permission for it, and throws when it still does. Grants are refused
-     * for now.
+     * Converges the grantee's one permission on the policy's site to the
+     * policy's role, creating, re-roling or deleting it as needed. A `null`
+     * role deletes it, which is how revocation is expressed. A revoke whose
+     * agent identity is already deleted writes nothing: it succeeds when the
+     * site holds no permission for it, and throws when it still does.
      */
     setPoliciesForUser: async (context, userId, _user, policies) => {
       const { requestId } = context;
@@ -245,11 +287,10 @@ export const newSitePrimitives = (
       }
       const log = logger.child({ requestId, siteId, userId });
       const payload = { requestId, query: siteId };
-      if (role) throw newUnsupported("grant sites");
 
       // A deleted site holds no permission, so a revoke of a grant on it has
       // nothing left to remove.
-      if (!(await callGraph(() => api.getSite(siteId), payload))) {
+      if (!role && !(await callGraph(() => api.getSite(siteId), payload))) {
         log.info("the site is gone, so the revoke has converged");
         return;
       }
@@ -260,7 +301,9 @@ export const newSitePrimitives = (
       // when the site holds no permission for the client ID, and throws when
       // it still does, so that P0 marks the revoke errored for someone to
       // remove it.
-      const grantee = await findAgentIdentity(context, userId);
+      const grantee = role
+        ? await assertAgentIdentity(context, userId)
+        : await findAgentIdentity(context, userId);
       if (!grantee) {
         const permissions = await callGraph(
           () => api.listSitePermissions(siteId),
@@ -278,6 +321,8 @@ export const newSitePrimitives = (
         );
         return;
       }
+      if (role) await assertGrantableSite(requestId, siteId);
+
       // A convergence read, not a verification one: seeing no entry means
       // none exists, never "the last write failed". Graph may leave roles out of
       // a list, so each entry for the grantee is read on its own.
@@ -321,10 +366,60 @@ export const newSitePrimitives = (
         log.info({ count: entries.length }, "revoked the grant");
         return;
       }
+
+      const [existing, ...duplicates] = entries;
+      for (const duplicate of duplicates) {
+        await callGraph(
+          () => api.deleteSitePermission(siteId, duplicate.id),
+          payload
+        );
+        log.info(
+          { permissionId: duplicate.id },
+          "removed a duplicate permission"
+        );
+      }
+      const existingRole = existing && getSettableRole(existing);
+
+      // Every branch below establishes success from the write's own response
+      // and never reads it back.
+      if (!existing) {
+        // SharePoint may refuse an agent identity created seconds earlier
+        // until Entra has replicated it.
+        await callGraph(
+          () =>
+            retryWhileReplicating(
+              () =>
+                api.createSitePermission(
+                  siteId,
+                  {
+                    appId: userId,
+                    displayName: grantee.displayName ?? userId,
+                  },
+                  role
+                ),
+              waitFor
+            ),
+          payload
+        );
+        log.info({ role }, "granted");
+        return;
+      }
+      if (existingRole !== role) {
+        await callGraph(
+          () => api.updateSitePermission(siteId, existing.id, role),
+          payload
+        );
+        log.info({ role, from: existingRole }, "changed the granted role");
+        return;
+      }
+      log.info({ role }, "permission already at the requested role");
     },
 
     /**
      * Lists every site but personal ones, keyed by Graph's composite ID.
+     *
+     * Nothing listed here is trusted at grant time: `setPoliciesForUser`
+     * reads the site again.
      *
      * TODO(INT-1912): the live test shows whether `Sites.FullControl.All`
      * alone is enough for `GET /sites/getAllSites`, which Microsoft documents

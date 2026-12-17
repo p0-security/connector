@@ -36,6 +36,12 @@ const permission = (
   appIds: string[] = [GRANTEE]
 ): SitePermission => ({ id: "perm-1", roles, appIds });
 
+const graphError = (statusCode: number, message = "refused") =>
+  Object.assign(new Error(message), { statusCode });
+
+/** Graph's answer for an object it hasn't replicated yet. */
+const NOT_REPLICATED = "Object with id 'cccccccc' not found.";
+
 const logger = createLogger();
 logger.level = "silent";
 
@@ -105,6 +111,39 @@ const converge = (role: "owner" | "read" | "write" | null, siteId = SITE_ID) =>
   perimeter.setPoliciesForUser(CONTEXT, GRANTEE, GRANTEE, [{ siteId, role }]);
 
 describe("setPoliciesForUser", () => {
+  it("creates the permission when the grantee has none", async () => {
+    await converge("write");
+
+    expect(api.createSitePermission).toHaveBeenCalledWith(
+      SITE_ID,
+      { appId: GRANTEE, displayName: AGENT.displayName },
+      "write"
+    );
+    expect(api.updateSitePermission).not.toHaveBeenCalled();
+    expect(api.deleteSitePermission).not.toHaveBeenCalled();
+  });
+
+  it("changes the role when the permission holds a different one", async () => {
+    api.listSitePermissions.mockResolvedValue([permission(["read"])]);
+
+    await converge("owner");
+
+    expect(api.updateSitePermission).toHaveBeenCalledWith(
+      SITE_ID,
+      "perm-1",
+      "owner"
+    );
+    expect(api.createSitePermission).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing when the permission is already at the requested role", async () => {
+    api.listSitePermissions.mockResolvedValue([permission(["write"])]);
+
+    await converge("write");
+
+    expectNoWrites();
+  });
+
   // Revocation is expressed as a null role, not as a delete endpoint.
   it("deletes the permission when the role is null", async () => {
     api.listSitePermissions.mockResolvedValue([permission(["write"])]);
@@ -122,6 +161,40 @@ describe("setPoliciesForUser", () => {
     await converge(null);
 
     expectNoWrites();
+  });
+
+  it("never reads back its own write", async () => {
+    await converge("write");
+
+    expect(api.listSitePermissions).toHaveBeenCalledTimes(1);
+    expect(api.listSitePermissions.mock.invocationCallOrder[0]).toBeLessThan(
+      api.createSitePermission.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("retries the create while the new agent identity replicates", async () => {
+    api.createSitePermission
+      .mockRejectedValueOnce(graphError(400, NOT_REPLICATED))
+      .mockResolvedValueOnce();
+
+    await converge("read");
+
+    expect(api.createSitePermission).toHaveBeenCalledTimes(2);
+  });
+
+  it("removes every duplicate of the grantee's permission on a grant", async () => {
+    api.listSitePermissions.mockResolvedValue([
+      permission(["read"]),
+      { ...permission(["read"]), id: "perm-2" },
+    ]);
+
+    await converge("read");
+
+    expect(api.deleteSitePermission).toHaveBeenCalledExactlyOnceWith(
+      SITE_ID,
+      "perm-2"
+    );
+    expect(api.createSitePermission).not.toHaveBeenCalled();
   });
 
   it("deletes every permission the grantee holds on a revoke", async () => {
@@ -154,6 +227,18 @@ describe("setPoliciesForUser", () => {
 
     await expect(converge(null)).resolves.toBeUndefined();
     expect(api.listSitePermissions).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it.each([
+    ["fullcontrol", ["fullcontrol"]],
+    ["several roles", ["read", "write"]],
+  ])("refuses to change a permission holding %s", async (_, roles) => {
+    api.listSitePermissions.mockResolvedValue([permission(roles)]);
+
+    const data = await errorData(() => converge("write"));
+
+    expect(data.type).toBe("dependency_violation");
     expectNoWrites();
   });
 
@@ -221,14 +306,6 @@ describe("setPoliciesForUser", () => {
     expect(api.getSitePermission).toHaveBeenCalledWith(SITE_ID, "perm-1");
     expect(api.deleteSitePermission).toHaveBeenCalledWith(SITE_ID, "perm-1");
   });
-
-  it("refuses a grant", async () => {
-    const data = await errorData(() => converge("read"));
-
-    expect(data.type).toBe("validation_error");
-    expect(api.getAgentIdentity).not.toHaveBeenCalled();
-    expectNoWrites();
-  });
 });
 
 describe("setPoliciesForUser site checks", () => {
@@ -262,9 +339,51 @@ describe("setPoliciesForUser site checks", () => {
     expect(api.getSite).not.toHaveBeenCalled();
     expectNoWrites();
   });
+
+  it.each([
+    ["Graph flags it", { isPersonalSite: true }],
+    [
+      "its host is a OneDrive host",
+      {
+        isPersonalSite: undefined,
+        webUrl: "https://contoso-my.sharepoint.com/personal/ana_contoso_com",
+      },
+    ],
+    [
+      "its path is a personal one",
+      {
+        isPersonalSite: undefined,
+        webUrl: "https://contoso.sharepoint.com/personal/ana_contoso_com",
+      },
+    ],
+  ])("refuses a personal site when %s", async (_, overrides) => {
+    api.getSite.mockResolvedValue({ ...SITE, ...overrides });
+
+    const data = await errorData(() => converge("read"));
+
+    expect(data.type).toBe("validation_error");
+    expect(api.listSitePermissions).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it("reports a site it can't find", async () => {
+    api.getSite.mockResolvedValue(undefined);
+
+    const data = await errorData(() => converge("read"));
+
+    expect(data.type).toBe("object_not_found");
+    expect(data.payload.query).toBe(SITE_ID);
+    expectNoWrites();
+  });
 });
 
 describe("the grantee guard", () => {
+  it("accepts an agent identity from the install's blueprint", async () => {
+    await converge("read");
+
+    expect(api.getAgentIdentity).toHaveBeenCalledWith(GRANTEE);
+  });
+
   it("compares blueprint client IDs in any case on a revoke", async () => {
     api.getAgentIdentity.mockResolvedValue({
       ...AGENT,
@@ -285,6 +404,37 @@ describe("the grantee guard", () => {
     api.listSitePermissions.mockResolvedValue([permission(["read"])]);
 
     const data = await errorData(() => converge(null));
+
+    expect(data.type).toBe("validation_error");
+    expect(api.listSitePermissions).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it.each([
+    [
+      "an agent identity from another blueprint",
+      () =>
+        api.getAgentIdentity.mockResolvedValue({
+          ...AGENT,
+          blueprintAppId: OTHER_BLUEPRINT_APP_ID,
+        }),
+    ],
+    [
+      "a service principal that isn't an agent identity",
+      () =>
+        api.getAgentIdentity.mockResolvedValue({
+          ...AGENT,
+          blueprintAppId: undefined,
+        }),
+    ],
+    [
+      "a client ID nothing in this tenant has",
+      () => api.getAgentIdentity.mockResolvedValue(undefined),
+    ],
+  ])("refuses %s before any write", async (_, arrange) => {
+    arrange();
+
+    const data = await errorData(() => converge("owner"));
 
     expect(data.type).toBe("validation_error");
     expect(api.listSitePermissions).not.toHaveBeenCalled();
@@ -333,6 +483,16 @@ describe("the grantee guard", () => {
 
     expect(data.type).toBe("dependency_violation");
     expectNoWrites();
+  });
+
+  it("refuses every grant while the blueprint's client ID is unset", async () => {
+    vi.stubEnv("P0_AGENT_IDENTITY_BLUEPRINT_APP_ID", "");
+
+    const data = await errorData(() => converge("read"));
+
+    expect(data.type).toBe("validation_error");
+    expect(data.message).toContain("P0_AGENT_IDENTITY_BLUEPRINT_APP_ID");
+    expect(api.getAgentIdentity).not.toHaveBeenCalled();
   });
 
   it("refuses every revoke while the blueprint's client ID is unset", async () => {
