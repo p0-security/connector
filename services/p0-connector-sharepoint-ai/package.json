@@ -20,6 +20,8 @@
     "build": "tsc --build"
   },
   "dependencies": {
+    "@azure/identity": "^4.13.0",
+    "@microsoft/microsoft-graph-client": "^3.0.7",
     "@p0security/connector-core": "workspace:^",
     "@trpc/server": "^11.10.0",
     "zod": "^4.3.6"
