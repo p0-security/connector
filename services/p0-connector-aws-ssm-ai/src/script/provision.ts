@@ -66,15 +66,31 @@ const COMMAND_TIME_LIMIT_SECONDS = 50;
 export const COMMAND_MAX_BYTES = 4096;
 
 /**
+ * The most approved commands one key can choose from. A list longer than
+ * this is a mistake, and a key line's size ends it sooner.
+ */
+export const COMMANDS_MAX_COUNT = 20;
+
+/**
  * An approved command as the script takes it: its UTF-8 in base64, which
  * can't hold a quote, a `$` or a line break, so it can't break out of the
  * key line or the shell. bash can't count repeats that high, so the script
- * checks the length on its own.
+ * checks the length on its own. A grant of several takes them with a comma
+ * between each two.
  */
-const ENCODED_COMMAND_SOURCE = "^[A-Za-z0-9+/]+={0,2}$";
+const ENCODED_COMMANDS_SOURCE = `^[A-Za-z0-9+/]+={0,2}(,[A-Za-z0-9+/]+={0,2}){0,${COMMANDS_MAX_COUNT - 1}}$`;
 const ENCODED_COMMAND_MAX_LENGTH = Math.ceil(COMMAND_MAX_BYTES / 3) * 4;
 
-const ENCODED_COMMAND_PATTERN = new RegExp(ENCODED_COMMAND_SOURCE);
+const ENCODED_COMMANDS_PATTERN = new RegExp(ENCODED_COMMANDS_SOURCE);
+
+/**
+ * The most characters the base64 of a list of two or more commands can
+ * hold, with the commas between them. sshd skips any key line longer than
+ * 8192 bytes without a word, and the key line of a list holds, besides the
+ * commands, the chooser, the wrapper and the key itself. A list of one
+ * keeps the line of a single command, and the limit of one command.
+ */
+export const COMMANDS_MAX_ENCODED_LENGTH = 5000;
 
 /**
  * Whether the connector can pin a key to this command so that it runs
@@ -177,6 +193,50 @@ export const TRY_AGAIN_EXIT_CODE = 75;
 
 const SHEBANG = "#!/bin/bash";
 
+/**
+ * What runs one approved command, given as the wrapper's argument in base64:
+ * no login shell, the time limit, and nothing on stdin. The key line of a
+ * single command holds the same text, quoted for sshd.
+ */
+export const COMMAND_WRAPPER = [
+  'cd && c="$(printf %s "$1" | base64 -d && echo .)" && exec timeout -k 2',
+  String(COMMAND_TIME_LIMIT_SECONDS),
+  '/bin/bash -c -- "${c%.}" </dev/null',
+].join(" ");
+
+/**
+ * What a key line of two or more approved commands runs first, as a shell
+ * program of one line with no single quote and no backslash but printf's
+ * octal escapes, so that it fits in single quotes in the key line. Its
+ * arguments are what the agent sent, the run-as user or an empty word, the
+ * wrapper that runs one command, and the approved commands in base64.
+ *
+ * It runs as the command user, which holds nothing of the agent's, and
+ * never runs anything the agent sent. It decodes each approved command and
+ * compares it, byte for byte, with the command the agent sent, as sent or
+ * as the gateway wraps it (`timeout -k 2 <n> "$SHELL" -c -- '<command>' ...`).
+ * On a match it runs the wrapper on that approved command, as a single
+ * command's key line does. Anything else it refuses with 126, so a wrapper
+ * it fails to read only costs the agent a refusal.
+ */
+export const COMMAND_CHOOSER = [
+  "o=$1; r=$2; w=$3; shift 3;",
+  "q=$(printf \\\\047); d=$(printf \\\\042); v=$(printf \\\\044); bs=$(printf \\\\134);",
+  'u=$o; pre="timeout -k 2 "; t=${o#"$pre"};',
+  'if [ "$t" != "$o" ]; then n=${t%% *};',
+  'case $n in ""|*[!0-9]*) ;; *)',
+  'a="$n $d${v}SHELL$d -c -- $q";',
+  'z="$q & p=${v}!; wait ${v}{p:?} 2>/dev/null; s=${v}?; kill -s KILL -- -${v}p 2>/dev/null; exit ${v}s";',
+  'x=${t#"$a"};',
+  'if [ "$x" != "$t" ] && [ "${x%"$z"}" != "$x" ]; then x=${x%"$z"}; u=${x//"$q$bs$q$q"/"$q"}; fi ;;',
+  "esac; fi;",
+  'm=; for b; do c=$(printf %s "$b" | base64 -d && echo .); c=${c%.};',
+  'if [ "$c" = "$o" ] || [ "$c" = "$u" ]; then m=$b; break; fi; done;',
+  '[ -n "$m" ] || { echo "p0-ssh-ai: that command is not one P0 approved" >&2; exit 126; };',
+  'if [ -n "$r" ]; then exec sudo -n -u "$r" -H -- /bin/bash -c "$w" p0-ssh-ai "$m"; fi;',
+  'exec /bin/bash -c "$w" p0-ssh-ai "$m"',
+].join(" ");
+
 // `String.raw` keeps every backslash for bash. JavaScript still reads `${`,
 // so the script uses no bash expansion of that form.
 const BODY = String.raw`# P0 SSH (AI): prepares a Linux user for an agent. It takes everything as
@@ -184,7 +244,7 @@ const BODY = String.raw`# P0 SSH (AI): prepares a Linux user for an agent. It ta
 # can run it.
 #
 #   ensure-key <user> <marker> <public key> [<run-as user>]
-#   ensure-command-key <command user> <marker> <public key> <command> [<run-as user>]
+#   ensure-command-key <command user> <marker> <public key> <commands> [<run-as user>]
 #   set-run-as <user> <marker> [<run-as user>...]
 #   remove-key <user> <marker>
 #   remove-command-user <command user> <marker>
@@ -769,9 +829,9 @@ ensure_command_user() {
 }
 
 # The options before the key on a command grant's key line. sshd runs only
-# this, whatever command the agent sends, so $SSH_ORIGINAL_COMMAND goes
-# unread. The approved command sits in the line as base64, which holds no
-# character that sshd or the shell reads, and the last shell decodes it.
+# this, so the agent's own command never reaches the shell. The approved
+# command sits in the line as base64, which holds no character that sshd or
+# the shell reads, and the last shell decodes it.
 # $(...) drops a command's trailing line breaks, so the decoder adds a dot
 # and the shell takes it off again: \044 is printf's $. The -- keeps bash
 # from reading a command that starts with - or + as its own options. The
@@ -780,14 +840,34 @@ ensure_command_user() {
 # none the wrapper runs as the command user. Unlike a session's, the shell
 # is no login shell: the run-as user's profile could hold what the agent
 # wrote, as its own user's does, and nothing may run before the command.
+#
+# A grant of one command ignores $SSH_ORIGINAL_COMMAND and runs that
+# command whatever the agent sends. A grant of several gives the key a
+# chooser first. The agent's command picks one of the approved ones when it
+# equals that one, and the chooser then runs the same wrapper on the
+# approved command. Anything else is refused. sshd reads \" inside the
+# quotes as a quote, so the line's own quotes are escaped when it is whole.
 command_options() {
-  local run_as="$1" wrapper
-  wrapper="$(printf '\047cd && c=\\"$(printf %%s \\"$1\\" | base64 -d && echo .)\\" && exec timeout -k 2 ${COMMAND_TIME_LIMIT_SECONDS} /bin/bash -c -- \\"\044{c%%.}\\" </dev/null\047 p0-ssh-ai \\"%s\\"' "$2")"
-  if [ -n "$run_as" ]; then
-    printf 'restrict,command="exec sudo -n -u %s -H -- /bin/bash -c %s"' "$run_as" "$wrapper"
-  else
-    printf 'restrict,command="exec /bin/bash -c %s"' "$wrapper"
-  fi
+  local run_as="$1" encoded="$2" wrapper chooser line each
+  case "$encoded" in
+    *,*) ;;
+    *)
+      wrapper="$(printf '\047cd && c=\\"$(printf %%s \\"$1\\" | base64 -d && echo .)\\" && exec timeout -k 2 ${COMMAND_TIME_LIMIT_SECONDS} /bin/bash -c -- \\"\044{c%%.}\\" </dev/null\047 p0-ssh-ai \\"%s\\"' "$encoded")"
+      if [ -n "$run_as" ]; then
+        printf 'restrict,command="exec sudo -n -u %s -H -- /bin/bash -c %s"' "$run_as" "$wrapper"
+      else
+        printf 'restrict,command="exec /bin/bash -c %s"' "$wrapper"
+      fi
+      return 0
+      ;;
+  esac
+  wrapper='${COMMAND_WRAPPER}'
+  chooser='${COMMAND_CHOOSER}'
+  line="exec /bin/bash -c '$chooser' p0-ssh-ai \"\$SSH_ORIGINAL_COMMAND\" '$run_as' '$wrapper'"
+  for each in $(printf %s "$encoded" | tr , ' '); do
+    line="$line '$each'"
+  done
+  printf 'restrict,command="%s"' "$(printf %s "$line" | sed 's/"/\\"/g')"
 }
 
 # Root writes the line, as the only one in the file, so a second try
@@ -897,8 +977,12 @@ main() {
         fail 'ensure-command-key takes a command user, a marker, a public key, a command and at most one run-as user'
       check 'command user name' '${COMMAND_USER_SOURCE}' "$user"
       check 'public key' '${PUBLIC_KEY_SOURCE}' "$1"
-      check 'command' '${ENCODED_COMMAND_SOURCE}' "$2"
-      [ "$(printf %s "$2" | wc -c)" -le ${ENCODED_COMMAND_MAX_LENGTH} ] || fail 'invalid command'
+      # One command in base64, or several with a comma between each two.
+      check 'command' '${ENCODED_COMMANDS_SOURCE}' "$2"
+      case "$2" in
+        *,*) [ "$(printf %s "$2" | wc -c)" -le ${COMMANDS_MAX_ENCODED_LENGTH} ] || fail 'invalid command' ;;
+        *) [ "$(printf %s "$2" | wc -c)" -le ${ENCODED_COMMAND_MAX_LENGTH} ] || fail 'invalid command' ;;
+      esac
       command="$2"
       if [ "$#" -eq 3 ]; then
         check 'run-as user' '${RUN_AS_SOURCE}' "$3"
@@ -963,8 +1047,11 @@ export type ProvisionAction =
       user: string;
       marker: string;
       publicKey: string;
-      /** The approved command, the only one the key line runs. */
-      command: string;
+      /**
+       * The approved command, the only one the key line runs, or the list
+       * the agent's command chooses from. A list of one is the command.
+       */
+      command: string | readonly string[];
       /** The user the command runs as. Absent runs it as `user` itself. */
       runAs?: string;
     }
@@ -1010,12 +1097,31 @@ const toRunAsUsers = (runAs: readonly string[]) =>
     .sort()
     .map((each) => validateArgument("run-as user", RUN_AS_PATTERN, each));
 
-/** The approved command as the script takes it, in base64. */
-const toEncodedCommand = (command: string) => {
-  if (!isPinnableCommand(command)) throw invalid("command");
-  const encoded = Buffer.from(command, "utf8").toString("base64");
-  if (encoded.length > ENCODED_COMMAND_MAX_LENGTH) throw invalid("command");
-  return validateArgument("command", ENCODED_COMMAND_PATTERN, encoded);
+/** The approved commands once each, in the order P0 sent them. */
+export const toCommandList = (command: string | readonly string[]) => [
+  ...new Set(typeof command === "string" ? [command] : command),
+];
+
+/**
+ * The approved commands as the script takes them: each in base64, with a
+ * comma between each two. One command is the single argument it always was.
+ */
+const toEncodedCommands = (command: string | readonly string[]) => {
+  const commands = toCommandList(command);
+  if (commands.length === 0 || commands.length > COMMANDS_MAX_COUNT) {
+    throw invalid("command");
+  }
+  const encoded = commands.map((each) => {
+    if (!isPinnableCommand(each)) throw invalid("command");
+    return Buffer.from(each, "utf8").toString("base64");
+  });
+  const joined = encoded.join(",");
+  const maxLength =
+    commands.length === 1
+      ? ENCODED_COMMAND_MAX_LENGTH
+      : COMMANDS_MAX_ENCODED_LENGTH;
+  if (joined.length > maxLength) throw invalid("command");
+  return validateArgument("command", ENCODED_COMMANDS_PATTERN, joined);
 };
 
 const toRunAsArguments = (runAs: string | undefined) =>
@@ -1041,7 +1147,7 @@ const toArguments = (input: ProvisionAction): string[] => {
       return [
         ...common,
         validateArgument("public key", PUBLIC_KEY_PATTERN, input.publicKey),
-        toEncodedCommand(input.command),
+        toEncodedCommands(input.command),
         ...toRunAsArguments(input.runAs),
       ];
     case "set-run-as":
