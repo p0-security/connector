@@ -37,7 +37,11 @@ import {
 import type { GraphErrorPayload } from "../../graph/errors.ts";
 import { callGraph } from "../../graph/errors.ts";
 import type { Wait } from "../../graph/replication.ts";
-import { untilReplicated, wait } from "../../graph/replication.ts";
+import {
+  retryWhileReplicating,
+  untilReplicated,
+  wait,
+} from "../../graph/replication.ts";
 import {
   isAgenticIdentityName,
   isGuid,
@@ -47,6 +51,10 @@ import { spec } from "./definition.ts";
 
 type Schema = ResourceRootSchemaOf<typeof spec>;
 type RequestContext = Schema["RequestContext"];
+
+/** Entra's limit on agent identities per blueprint when a non-Microsoft
+ * platform creates them with app-only calls. */
+export const MAX_AGENT_IDENTITIES_PER_BLUEPRINT = 250;
 
 const newRefusal = (message: string, payload: GraphErrorPayload) =>
   new ConnectorError({ type: "validation_error", message, payload });
@@ -112,6 +120,27 @@ export const newAgenticIdentityPrimitives = (
       (identity) => isFrom(identity, blueprintAppId)
     );
 
+  /** The directory user who sponsors the agent identity. Refuses a guest,
+   * who can't sponsor one, and a name no user has. */
+  const findSponsor = async (requestId: string, sponsorUpn: string) => {
+    const payload = { requestId, query: sponsorUpn };
+    const sponsor = await callGraph(() => api.getUser(sponsorUpn), payload);
+    if (!sponsor) {
+      throw new ConnectorError({
+        type: "object_not_found",
+        message: `No user named '${sponsorUpn}' is in this directory, so they can't sponsor the agent identity for this grant. Request access with the account you sign in to Microsoft with.`,
+        payload,
+      });
+    }
+    if (sponsor.userType?.toLowerCase() === "guest") {
+      throw newRefusal(
+        `'${sponsorUpn}' is a guest in this directory, and a guest can't sponsor an agent identity. Request access with an account that is a member of the directory.`,
+        payload
+      );
+    }
+    return sponsor;
+  };
+
   return {
     validation: () => ({
       user: {
@@ -126,16 +155,87 @@ export const newAgenticIdentityPrimitives = (
       },
     }),
 
-    getUser: async () => {
-      throw newUnsupported("look up agent identities yet");
+    /** The client ID of this blueprint's agent identity with the body's name,
+     * or null when there is none yet. */
+    getUser: async (context, body) => {
+      const { blueprintAppId } = getConfig(context);
+      const own = await listOwnIdentities(blueprintAppId, {
+        requestId: context.requestId,
+        query: body.displayName,
+      });
+      return (
+        own.find((identity) => identity.displayName === body.displayName)
+          ?.appId ?? null
+      );
     },
 
-    createUser: async () => {
-      throw newUnsupported("create agent identities yet");
+    /**
+     * Creates the agent identity, or answers the one this blueprint already
+     * has with the body's name, so a retry after a lost response doesn't make
+     * a second one.
+     *
+     * Find then create isn't atomic. What keeps two calls for one name apart
+     * is P0's resource-root lock on it, taken around the stage's calls, and
+     * every grant names a fresh identity.
+     */
+    createUser: async (context, body) => {
+      const { blueprintAppId } = getConfig(context);
+      const { requestId } = context;
+      const name = body.displayName;
+      const log = logger.child({ requestId, name });
+      const payload = { requestId, query: name };
+
+      const own = await listOwnIdentities(blueprintAppId, payload);
+      const found = own.find((identity) => identity.displayName === name);
+      if (found) {
+        log.info({ appId: found.appId }, "the agent identity already exists");
+        return found.appId;
+      }
+      if (own.length >= MAX_AGENT_IDENTITIES_PER_BLUEPRINT) {
+        throw new ConnectorError({
+          type: "dependency_violation",
+          message: `Your agent identity blueprint already has ${own.length} agent identities, and Microsoft Entra allows ${MAX_AGENT_IDENTITIES_PER_BLUEPRINT}. Each active P0 grant holds one. Wait for some grants to end, or revoke ones no longer needed, then request access again.`,
+          payload: { requestId, count: own.length },
+        });
+      }
+
+      const sponsor = await findSponsor(requestId, body.sponsorUpn);
+      // Entra can answer 400 "Object with id not found" for a sponsor or
+      // blueprint it hasn't replicated yet. No identity exists after a 400,
+      // so the create is safe to repeat.
+      const created = await callGraph(
+        () =>
+          retryWhileReplicating(
+            () =>
+              api.createAgentIdentity({
+                displayName: name,
+                blueprintAppId,
+                sponsorId: sponsor.id,
+              }),
+            waitFor
+          ),
+        payload
+      );
+      log.info({ appId: created.appId }, "created the agent identity");
+      return created.appId;
     },
 
-    setPoliciesForUser: async () => {
-      throw newUnsupported("set policies on agent identities yet");
+    /**
+     * A no-op for the empty policy list, which is all P0 sends. Any policy is
+     * refused: an agent identity holds none here.
+     */
+    setPoliciesForUser: async (context, userId, _user, policies) => {
+      getConfig(context);
+      if (policies.length > 0) {
+        // `unknown`, not `validation_error`: P0 never sends a policy here, so
+        // one is a P0 backend bug rather than anything the requestor could
+        // correct.
+        throw new ConnectorError({
+          type: "unknown",
+          message: `P0 sent ${policies.length} policies for agent identity '${userId}', which holds none.`,
+          payload: { requestId: context.requestId, nPolicies: policies.length },
+        });
+      }
     },
 
     /**

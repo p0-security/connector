@@ -1,8 +1,15 @@
-import { ConnectorError, createLogger } from "@p0security/connector-core";
+import {
+  ConnectorError,
+  buildResourceRootSecurityPerimeter,
+  createLogger,
+} from "@p0security/connector-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentIdentity, EntraApi } from "../../../graph/api.ts";
-import { newAgenticIdentityPrimitives } from "../handler.ts";
+import {
+  MAX_AGENT_IDENTITIES_PER_BLUEPRINT,
+  newAgenticIdentityPrimitives,
+} from "../handler.ts";
 
 const TENANT_ID = "11111111-2222-3333-4444-555555555555";
 const BLUEPRINT_APP_ID = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -31,6 +38,12 @@ const identities = (count: number, blueprintAppId = BLUEPRINT_APP_ID) =>
     displayName: `p0a-other-agent-${index.toString(16).padStart(8, "0")}`,
     blueprintAppId,
   }));
+
+const graphError = (statusCode: number, message = "refused") =>
+  Object.assign(new Error(message), { statusCode });
+
+/** Entra's answer for an object it hasn't replicated yet. */
+const NOT_REPLICATED = "Object with id 'bbbbbbbb' not found.";
 
 const logger = createLogger();
 logger.level = "silent";
@@ -115,13 +128,20 @@ describe("namespacing", () => {
 });
 
 describe("the install's settings", () => {
-  it.each(["P0_INVOKER_TENANT_ID", "P0_AGENT_IDENTITY_BLUEPRINT_APP_ID"])(
-    "refuses every request when %s is unset",
-    async (name) => {
+  it.each([
+    ["P0_INVOKER_TENANT_ID", "createUser"],
+    ["P0_INVOKER_TENANT_ID", "deleteUser"],
+    ["P0_AGENT_IDENTITY_BLUEPRINT_APP_ID", "createUser"],
+    ["P0_AGENT_IDENTITY_BLUEPRINT_APP_ID", "deleteUser"],
+  ] as const)(
+    "refuses every request when %s is unset (%s)",
+    async (name, call) => {
       vi.stubEnv(name, "");
 
       const data = await errorData(() =>
-        perimeter.deleteUser(CONTEXT, APP_ID, BODY)
+        call === "createUser"
+          ? perimeter.createUser(CONTEXT, BODY)
+          : perimeter.deleteUser(CONTEXT, APP_ID, BODY)
       );
 
       expect(data.type).toBe("validation_error");
@@ -141,6 +161,135 @@ describe("the install's settings", () => {
 
     expect(data.type).toBe("validation_error");
     expectNoWrites();
+  });
+});
+
+describe("getUser", () => {
+  it("answers the client ID of this blueprint's identity with the name", async () => {
+    api.listAgentIdentities.mockResolvedValue([...identities(2), IDENTITY]);
+
+    await expect(perimeter.getUser(CONTEXT, BODY)).resolves.toBe(APP_ID);
+  });
+
+  it("answers null when there is none", async () => {
+    await expect(perimeter.getUser(CONTEXT, BODY)).resolves.toBeNull();
+  });
+
+  it("ignores an identity with the name from another blueprint", async () => {
+    api.listAgentIdentities.mockResolvedValue([
+      { ...IDENTITY, blueprintAppId: OTHER_BLUEPRINT_APP_ID },
+    ]);
+
+    await expect(perimeter.getUser(CONTEXT, BODY)).resolves.toBeNull();
+  });
+});
+
+describe("createUser", () => {
+  it("creates the identity from the blueprint, sponsored by the requester", async () => {
+    await expect(perimeter.createUser(CONTEXT, BODY)).resolves.toBe(APP_ID);
+
+    expect(api.getUser).toHaveBeenCalledWith(SPONSOR_UPN);
+    expect(api.createAgentIdentity).toHaveBeenCalledWith({
+      displayName: NAME,
+      blueprintAppId: BLUEPRINT_APP_ID,
+      sponsorId: SPONSOR_ID,
+    });
+  });
+
+  it("answers the existing identity and writes nothing on a repeat create", async () => {
+    api.listAgentIdentities.mockResolvedValue([IDENTITY]);
+
+    await expect(perimeter.createUser(CONTEXT, BODY)).resolves.toBe(APP_ID);
+    expect(api.getUser).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it(`refuses once the blueprint holds ${MAX_AGENT_IDENTITIES_PER_BLUEPRINT} identities`, async () => {
+    api.listAgentIdentities.mockResolvedValue(
+      identities(MAX_AGENT_IDENTITIES_PER_BLUEPRINT)
+    );
+
+    const data = await errorData(() => perimeter.createUser(CONTEXT, BODY));
+
+    expect(data.type).toBe("dependency_violation");
+    expect(data.message).toContain("250");
+    expectNoWrites();
+  });
+
+  it("counts only this blueprint's identities toward the limit", async () => {
+    api.listAgentIdentities.mockResolvedValue([
+      ...identities(MAX_AGENT_IDENTITIES_PER_BLUEPRINT, OTHER_BLUEPRINT_APP_ID),
+      ...identities(MAX_AGENT_IDENTITIES_PER_BLUEPRINT - 1),
+    ]);
+
+    await expect(perimeter.createUser(CONTEXT, BODY)).resolves.toBe(APP_ID);
+  });
+
+  it("refuses a sponsor who isn't in the directory", async () => {
+    api.getUser.mockResolvedValue(undefined);
+
+    const data = await errorData(() => perimeter.createUser(CONTEXT, BODY));
+
+    expect(data.type).toBe("object_not_found");
+    expect(data.payload.query).toBe(SPONSOR_UPN);
+    expectNoWrites();
+  });
+
+  it("refuses a guest sponsor", async () => {
+    api.getUser.mockResolvedValue({ id: SPONSOR_ID, userType: "Guest" });
+
+    const data = await errorData(() => perimeter.createUser(CONTEXT, BODY));
+
+    expect(data.type).toBe("validation_error");
+    expect(data.message).toContain("guest");
+    expectNoWrites();
+  });
+
+  it("retries a create Entra refuses while it replicates", async () => {
+    api.createAgentIdentity
+      .mockRejectedValueOnce(graphError(400, NOT_REPLICATED))
+      .mockResolvedValue(IDENTITY);
+
+    await expect(perimeter.createUser(CONTEXT, BODY)).resolves.toBe(APP_ID);
+    expect(api.createAgentIdentity).toHaveBeenCalledTimes(2);
+    expect(waitFor).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("provisionUser through the perimeter", () => {
+  const provision = () =>
+    buildResourceRootSecurityPerimeter(perimeter).provisionUser({
+      userBody: BODY,
+      context: CONTEXT,
+    });
+
+  it("creates the identity on the first call", async () => {
+    await expect(provision()).resolves.toBe(APP_ID);
+    expect(api.createAgentIdentity).toHaveBeenCalledTimes(1);
+  });
+
+  // The app's stage calls this, and a repeated stage must be a no-op.
+  it("answers the same client ID and writes nothing on a repeat", async () => {
+    api.listAgentIdentities.mockResolvedValue([IDENTITY]);
+
+    await expect(provision()).resolves.toBe(APP_ID);
+    expectNoWrites();
+  });
+});
+
+describe("setPoliciesForUser", () => {
+  it("does nothing for no policies", async () => {
+    await perimeter.setPoliciesForUser(CONTEXT, APP_ID, BODY, []);
+
+    expectNoWrites();
+  });
+
+  it("refuses any policy", async () => {
+    const data = await errorData(() =>
+      perimeter.setPoliciesForUser(CONTEXT, APP_ID, BODY, [{}])
+    );
+
+    expect(data.type).toBe("unknown");
   });
 });
 
@@ -242,22 +391,6 @@ describe("deleteUser", () => {
     await perimeter.deleteUser(CONTEXT, APP_ID, BODY);
 
     expect(api.deleteAgentIdentity).toHaveBeenCalledWith(OBJECT_ID);
-  });
-});
-
-describe("the grant's calls", () => {
-  it.each([
-    ["getUser", () => perimeter.getUser(CONTEXT, BODY)],
-    ["createUser", () => perimeter.createUser(CONTEXT, BODY)],
-    [
-      "setPoliciesForUser",
-      () => perimeter.setPoliciesForUser(CONTEXT, APP_ID, BODY, []),
-    ],
-  ])("refuse %s", async (_, call) => {
-    const data = await errorData(call);
-
-    expect(data.type).toBe("validation_error");
-    expectNoWrites();
   });
 });
 
