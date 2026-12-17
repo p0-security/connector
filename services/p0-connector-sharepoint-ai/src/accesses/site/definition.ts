@@ -6,7 +6,9 @@ import { SiteRoles } from "../../graph/api.ts";
 
 // The grantee is the agent identity the Microsoft Entra Agent ID (AI)
 // connector made for this grant, and a site permission names it by client ID,
-// so body and id are the same string. Its shape is enforced in `validation`.
+// so body and id are the same string. Its shape is enforced in `validation`,
+// and that it comes from the install's blueprint in the primitives, before
+// any write.
 const userBody = z.string().min(1);
 const userId = z.string().min(1);
 

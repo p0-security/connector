@@ -11,14 +11,37 @@ import {
   newResourceRootRouter,
 } from "@p0security/connector-core";
 
-import type { SharePointSite, SiteApi } from "../../graph/api.ts";
-import { newSiteApi } from "../../graph/api.ts";
+import type {
+  GranteeAgentIdentity,
+  SharePointSite,
+  SiteApi,
+  SitePermission,
+  SiteRole,
+} from "../../graph/api.ts";
+import { SiteRoles, newSiteApi } from "../../graph/api.ts";
 import { newGraphClient } from "../../graph/client.ts";
+import type { GraphErrorPayload } from "../../graph/errors.ts";
 import { callGraph } from "../../graph/errors.ts";
+import type { Wait } from "../../graph/replication.ts";
+import { untilReplicated, wait } from "../../graph/replication.ts";
 import { getSiteKey, isGuid, isPersonalHost } from "../../ids.ts";
 import { spec } from "./definition.ts";
 
 type SiteSchema = ResourceRootSchemaOf<typeof spec>;
+type RequestContext = SiteSchema["RequestContext"];
+
+/** The client ID of the Microsoft Entra Agent ID (AI) install's agent
+ * identity blueprint, which every grantee comes from. The customer's
+ * Terraform sets it from that install. Nothing in a call can change it. */
+export const BLUEPRINT_APP_ID_ENV = "P0_AGENT_IDENTITY_BLUEPRINT_APP_ID";
+
+/** Only a role this connector can set is one it is willing to find already on
+ * a permission it is about to converge. */
+const isSettable = (role: string): role is SiteRole =>
+  SiteRoles.some((settable) => settable === role);
+
+const newRefusal = (message: string, payload: GraphErrorPayload) =>
+  new ConnectorError({ type: "validation_error", message, payload });
 
 /** Refuses a call this connector doesn't serve yet. */
 const newUnsupported = (call: string) =>
@@ -49,23 +72,96 @@ const isPersonal = (site: SharePointSite, logger: Logger): boolean => {
   }
 };
 
+/** Every permission on the site that names the client ID. */
+const filterEntries = (
+  permissions: SitePermission[],
+  clientId: string
+): SitePermission[] => {
+  const id = clientId.toLowerCase();
+  return permissions.filter((permission) =>
+    permission.appIds.some((appId) => appId.toLowerCase() === id)
+  );
+};
+
+/** The role on an entry this connector could have written, which holds one
+ * role it can set, for one app, or `undefined` for any other entry. */
+const getSettableRole = (permission: SitePermission): SiteRole | undefined => {
+  const [role, ...rest] = permission.roles;
+  return permission.appIds.length === 1 &&
+    role !== undefined &&
+    rest.length === 0 &&
+    isSettable(role)
+    ? role
+    : undefined;
+};
+
 /**
  * The SharePoint grant path.
  *
- * One application permission per grant, on the requested site, for the
- * per-grant agent identity the Microsoft Entra Agent ID (AI) connector made.
+ * One application permission per grant, on the requested site, written by the
+ * connector's own managed identity, which holds `Sites.FullControl.All`. The
+ * grantee is the per-grant agent identity the Microsoft Entra Agent ID (AI)
+ * connector made. The requester acts through it with delegated
+ * `Sites.Selected`, so this permission is the only site the requester reaches
+ * through P0, at this role at most.
  *
  * Exported separately from {@link router} so the primitives can be driven
  * against a {@link SiteApi} double.
+ *
+ * @param waitFor how to wait between replication retries. Tests pass a no-op.
  */
 export const newSitePrimitives = (
   logger: Logger,
-  api: SiteApi
+  api: SiteApi,
+  waitFor: Wait = wait
 ): ResourceRootConnectorPrimitives<SiteSchema> => {
+  /**
+   * The grantee guard. `Sites.FullControl.All` can grant any app in the
+   * tenant, and a client ID carries no namespace, so before any write this
+   * proves the client ID is an agent identity from the install's blueprint.
+   *
+   * The agent identity is often minutes old, so a lookup that misses is read
+   * again for a while before it counts as gone.
+   *
+   * Answers `undefined`, rather than refusing, only when nothing has this
+   * client ID, so that a revoke can tell an agent identity already deleted
+   * from a principal it mustn't touch. Every caller that goes on to write
+   * refuses that answer.
+   */
+  const findAgentIdentity = async (
+    { requestId }: RequestContext,
+    clientId: string
+  ): Promise<GranteeAgentIdentity | undefined> => {
+    const payload = { requestId, query: clientId };
+    const blueprintAppId = process.env[BLUEPRINT_APP_ID_ENV]?.trim();
+    if (!blueprintAppId) {
+      throw newRefusal(
+        `The Microsoft SharePoint (AI) connector refuses every grant and revoke: ${BLUEPRINT_APP_ID_ENV} isn't set on its Container App. Run terraform apply again on the configuration you installed it with, which sets it to the client ID of your Microsoft Entra Agent ID (AI) blueprint.`,
+        { requestId }
+      );
+    }
+    const identity = await callGraph(
+      () => untilReplicated(() => api.getAgentIdentity(clientId), waitFor),
+      payload
+    );
+    if (!identity) return undefined;
+    if (
+      identity.blueprintAppId?.toLowerCase() !== blueprintAppId.toLowerCase()
+    ) {
+      throw newRefusal(
+        `'${clientId}' isn't an agent identity from your Microsoft Entra Agent ID (AI) blueprint, so the Microsoft SharePoint (AI) connector won't grant or revoke a site for it. Check that ${BLUEPRINT_APP_ID_ENV} on the Microsoft SharePoint (AI) connector is the client ID of that blueprint.`,
+        payload
+      );
+    }
+    return identity;
+  };
+
   return {
     validation: () => {
       // A client ID is a GUID and carries no namespace, so this only checks the
-      // shape it must have to be written into a Graph path.
+      // shape it must have to be written into a Graph path. The I/O half of
+      // the guard, that it is an agent identity from the install's blueprint,
+      // runs before every write.
       const isClientId = async (clientId: string) => isGuid(clientId);
       return {
         user: {
@@ -112,8 +208,119 @@ export const newSitePrimitives = (
       );
     },
 
-    setPoliciesForUser: async () => {
-      throw newUnsupported("grant or revoke sites");
+    /**
+     * Revokes: deletes the grantee's permission on the policy's site, which
+     * is how a `null` role is expressed. A revoke whose agent identity is
+     * already deleted writes nothing: it succeeds when the site holds no
+     * permission for it, and throws when it still does. Grants are refused
+     * for now.
+     */
+    setPoliciesForUser: async (context, userId, _user, policies) => {
+      const { requestId } = context;
+
+      if (policies.length !== 1) {
+        // `unknown`, not `validation_error`: the control plane always sends
+        // one policy, so any other count is a P0 backend bug rather than
+        // anything the requestor could correct.
+        throw new ConnectorError({
+          type: "unknown",
+          message: `P0 sent ${policies.length} policies for a SharePoint grant, which takes exactly 1.`,
+          payload: { requestId, nPolicies: policies.length },
+        });
+      }
+      const [{ siteId: requested, role }] = policies;
+
+      const siteId = getSiteKey(requested);
+      if (!siteId) {
+        throw newRefusal(
+          `'${requested}' isn't a SharePoint Online site ID. Request the site by its Microsoft Graph ID, in the form <host>.sharepoint.com,<site collection ID>,<web ID>.`,
+          { requestId, siteId: requested }
+        );
+      }
+      if (siteId !== getSiteKey(context.siteId)) {
+        throw newRefusal(
+          `SharePoint site '${requested}' isn't the site this request was approved for. Request access to it separately.`,
+          { requestId, siteId: requested }
+        );
+      }
+      const log = logger.child({ requestId, siteId, userId });
+      const payload = { requestId, query: siteId };
+      if (role) throw newUnsupported("grant sites");
+
+      // A deleted site holds no permission, so a revoke of a grant on it has
+      // nothing left to remove.
+      if (!(await callGraph(() => api.getSite(siteId), payload))) {
+        log.info("the site is gone, so the revoke has converged");
+        return;
+      }
+
+      // The Microsoft Entra Agent ID (AI) connector may already have deleted
+      // the agent identity. A grant is refused. A revoke can't prove the client
+      // ID was ever this blueprint's, so it deletes nothing: it has converged
+      // when the site holds no permission for the client ID, and throws when
+      // it still does, so that P0 marks the revoke errored for someone to
+      // remove it.
+      const grantee = await findAgentIdentity(context, userId);
+      if (!grantee) {
+        const permissions = await callGraph(
+          () => api.listSitePermissions(siteId),
+          payload
+        );
+        if (filterEntries(permissions, userId).length > 0) {
+          throw new ConnectorError({
+            type: "dependency_violation",
+            message: `Agent identity '${userId}' no longer exists in this directory, but it still has a permission on SharePoint site '${siteId}'. The Microsoft SharePoint (AI) connector can't confirm it granted that permission, so it won't remove it. Remove it in SharePoint.`,
+            payload: { requestId, siteId },
+          });
+        }
+        log.info(
+          "the agent identity is gone and the site holds no permission for it, so the revoke has converged"
+        );
+        return;
+      }
+      // A convergence read, not a verification one: seeing no entry means
+      // none exists, never "the last write failed". Graph may leave roles out of
+      // a list, so each entry for the grantee is read on its own.
+      const listed = filterEntries(
+        await callGraph(() => api.listSitePermissions(siteId), payload),
+        userId
+      );
+      const entries = (
+        await Promise.all(
+          listed.map((entry) =>
+            callGraph(() => api.getSitePermission(siteId, entry.id), payload)
+          )
+        )
+      ).flatMap((entry) => (entry ? [entry] : []));
+
+      const foreign = entries.find((entry) => !getSettableRole(entry));
+      if (foreign) {
+        // A permission this connector can't have written: `fullcontrol`,
+        // several roles at once, or one shared with another app. Refused
+        // rather than rewritten or deleted.
+        throw new ConnectorError({
+          type: "dependency_violation",
+          message: `Agent identity '${userId}' already holds a permission on this site that the Microsoft SharePoint (AI) connector didn't grant and won't change (roles: ${foreign.roles.join(", ") || "none"}; apps on it: ${foreign.appIds.length}). Remove that site permission in SharePoint, then try again.`,
+          payload: { requestId, siteId, roles: foreign.roles.join(",") },
+        });
+      }
+
+      if (!role) {
+        if (entries.length === 0) {
+          log.info("no permission to revoke; already converged");
+          return;
+        }
+        // A create the SDK retried after a lost response can leave more than
+        // one entry, so every one of them goes.
+        for (const entry of entries) {
+          await callGraph(
+            () => api.deleteSitePermission(siteId, entry.id),
+            payload
+          );
+        }
+        log.info({ count: entries.length }, "revoked the grant");
+        return;
+      }
     },
 
     /**
