@@ -21,7 +21,8 @@ const policy = z.object({
   role: z.enum(SiteRoles).nullable(),
 });
 
-// The control plane does the matching and filtering.
+// Lists every site in the tenant but personal ones. The control plane does the
+// matching and filtering.
 const listerQuery = z.object({
   type: z.literal("site"),
 });

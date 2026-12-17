@@ -11,7 +11,11 @@ import {
   newResourceRootRouter,
 } from "@p0security/connector-core";
 
-import { isGuid } from "../../ids.ts";
+import type { SharePointSite, SiteApi } from "../../graph/api.ts";
+import { newSiteApi } from "../../graph/api.ts";
+import { newGraphClient } from "../../graph/client.ts";
+import { callGraph } from "../../graph/errors.ts";
+import { getSiteKey, isGuid, isPersonalHost } from "../../ids.ts";
 import { spec } from "./definition.ts";
 
 type SiteSchema = ResourceRootSchemaOf<typeof spec>;
@@ -24,6 +28,27 @@ const newUnsupported = (call: string) =>
     payload: {},
   });
 
+/** A OneDrive personal site, by Graph's flag, with its host and path as a
+ * backstop. */
+const isPersonal = (site: SharePointSite, logger: Logger): boolean => {
+  if (site.isPersonalSite) return true;
+  if (isPersonalHost(site.id.toLowerCase())) return true;
+  if (!site.webUrl) return false;
+  try {
+    const url = new URL(site.webUrl);
+    return (
+      url.hostname.toLowerCase().endsWith("-my.sharepoint.com") ||
+      url.pathname.toLowerCase().startsWith("/personal/")
+    );
+  } catch (error) {
+    logger.warn(
+      { siteId: site.id, error: String(error) },
+      "the site's webUrl isn't a URL, so it is judged by its flag and ID alone"
+    );
+    return false;
+  }
+};
+
 /**
  * The SharePoint grant path.
  *
@@ -31,10 +56,11 @@ const newUnsupported = (call: string) =>
  * per-grant agent identity the Microsoft Entra Agent ID (AI) connector made.
  *
  * Exported separately from {@link router} so the primitives can be driven
- * directly in tests.
+ * against a {@link SiteApi} double.
  */
 export const newSitePrimitives = (
-  logger: Logger
+  logger: Logger,
+  api: SiteApi
 ): ResourceRootConnectorPrimitives<SiteSchema> => {
   return {
     validation: () => {
@@ -90,13 +116,31 @@ export const newSitePrimitives = (
       throw newUnsupported("grant or revoke sites");
     },
 
+    /**
+     * Lists every site but personal ones, keyed by Graph's composite ID.
+     *
+     * TODO(INT-1912): the live test shows whether `Sites.FullControl.All`
+     * alone is enough for `GET /sites/getAllSites`, which Microsoft documents
+     * under `Sites.Read.All`.
+     */
     list: async () => {
-      throw newUnsupported("list sites");
+      const sites = await callGraph(() => api.listSites(), { query: "sites" });
+      return sites
+        .filter(
+          (site) =>
+            getSiteKey(site.id) !== undefined && !isPersonal(site, logger)
+        )
+        .map((site) => ({ key: site.id, value: site.name }));
     },
   };
 };
 
+// The Graph client is built once per process rather than per call: it holds
+// the token cache, and the connector's identity never varies by request.
+let siteApi: SiteApi | undefined;
+const getSharedSiteApi = () => (siteApi ??= newSiteApi(newGraphClient()));
+
 export const router = (t: AnyConnectorTRPCInstance) =>
   newResourceRootRouter<SiteSchema>(t, spec, (ctx: ConnectorContext) =>
-    newSitePrimitives(ctx.logger)
+    newSitePrimitives(ctx.logger, getSharedSiteApi())
   );
