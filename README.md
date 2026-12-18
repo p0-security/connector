@@ -101,9 +101,11 @@ Once a tag is pushed, never move or delete it. Fix a released bug in the next ve
 
 ### Repository settings
 
-- The `npm-publish` environment. It only admits `main`, so a run from another branch cannot publish,
-  even if the branch edits `release.yaml`. Create it before a workflow references it: GitHub creates
-  a missing environment with no protection.
+- The `npm-publish` environment, with no secrets. Its deployment branch rule admits only `main`, and
+  administrators cannot bypass it. A run from another branch then cannot publish, even if the branch
+  edits `release.yaml`. If the edit removes the environment, the job runs but NPM refuses the
+  credential, because the trusted publisher names the environment. Create the environment before a
+  workflow references it: GitHub creates a missing environment with no protection.
 - A trusted publisher on NPM for each of `@p0security/connector-core` and
   `@p0security/connector-sdk` (package **Settings → Trusted Publisher → GitHub Actions**):
   organization `p0-security`, repository `connector`, workflow `release.yaml`, environment
