@@ -154,12 +154,21 @@ jobs:
           fi
           echo "All $(wc -w <<< "$images") images exist at $tag."
 
-  npm-publish:
-    name: Publish to NPM
+  # Builds and packs the packages. This job installs dependencies and runs
+  # the build, so it gets no OIDC token: anything it runs could otherwise
+  # exchange one for an NPM publish credential.
+  npm-pack:
+    name: Pack the NPM packages
     if: inputs.tag-prefix == 'npm'
     needs: [verify, lint, test]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      node-version: ${{ steps.node.outputs.version }}
+    # Install scripts are the main way a dependency runs code at install
+    # time, and the packages build without them.
+    env:
+      YARN_ENABLE_SCRIPTS: "false"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -167,19 +176,68 @@ jobs:
 
       - uses: ./.github/actions/yarn-setup
 
-      # Builds every workspace, then publishes connector-core and
-      # connector-sdk only, core first because the SDK depends on it.
-      # --tolerate-republish skips a version already on NPM, so a re-run after
-      # a partial publish finishes the other package.
-      - name: Publish
-        if: ${{ !inputs.dry-run }}
-        run: yarn :publish
-        env:
-          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_AUTH_TOKEN }}
+      - name: Pack
+        run: yarn :pack
 
-      - name: Build only (dry run)
-        if: ${{ inputs.dry-run }}
-        run: yarn :build
+      - name: Node version
+        id: node
+        run: echo "version=$(cat .nvmrc)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-packages
+          path: npm-packages/*.tgz
+          if-no-files-found: error
+
+  # Publishes the packed tarballs with NPM trusted publishing: NPM trusts this
+  # repository, release.yaml and the npm-publish environment, and exchanges
+  # the job's OIDC token for a short-lived publish credential. The job checks
+  # out no code and installs nothing, so only the steps below can request the
+  # token. The npm-publish environment admits only main, so a run from a
+  # branch, even one that edits this file, gets no credential.
+  npm-publish:
+    name: Publish to NPM
+    if: inputs.tag-prefix == 'npm' && !inputs.dry-run
+    needs: npm-pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish
+    permissions:
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: npm-packages
+
+      # Trusted publishing needs npm 11.5.1 or later, which Node 24 ships.
+      # No registry-url: that writes an .npmrc expecting a token.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ needs.npm-pack.outputs.node-version }}
+          package-manager-cache: false
+
+      # Core first, because the SDK depends on it. A version already on NPM
+      # is skipped, so a re-run after a partial publish finishes the other
+      # package.
+      - name: Publish
+        run: |
+          for pkg in connector-core connector-sdk; do
+            name="@p0security/$pkg"
+            file="npm-packages/@p0security-$pkg-$VERSION.tgz"
+            manifest=$(tar -xOzf "$file" package/package.json)
+            if [ "$(jq -r '.name + "@" + .version' <<< "$manifest")" != "$name@$VERSION" ]; then
+              echo "::error::$file does not hold $name@$VERSION."
+              exit 1
+            fi
+            if npm view "$name@$VERSION" version > /dev/null 2>&1; then
+              echo "$name@$VERSION is already on NPM."
+            else
+              npm publish "$file" --access public
+            fi
+          done
 
   tag:
     name: Tag the release
