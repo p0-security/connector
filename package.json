@@ -7,7 +7,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    ":build": "yarn workspaces foreach --all --topological run build",
+    ":build": "yarn workspaces foreach --all --topological --parallel --jobs 4 run build",
     ":test": "NODE_ENV=unit FORCE_COLOR=1 vitest run",
     ":format": "prettier --write '**/*.{html,js,mjs,ts,json,less,md,yaml,yml}'",
     ":format:lint": "prettier --check '**/*.{html,js,mjs,ts,json,less,md,yaml,yml}'",
