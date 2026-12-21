@@ -70,7 +70,8 @@ jobs:
             echo "::error::$COMMIT is not a commit in this repository."
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$sha" origin/main; then
+          # The full ref, because git would prefer a tag named origin/main.
+          if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
             echo "::error::$sha is not on main."
             exit 1
           fi
