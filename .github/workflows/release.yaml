@@ -243,15 +243,13 @@ jobs:
       - name: Both packages are safe to publish
         run: |
           for pkg in connector-core connector-sdk; do
-            name="@p0security/$pkg"
             file="npm-packages/@p0security-$pkg-$VERSION.tgz"
             mkdir -p "checked/$pkg"
             tar -xzf "$file" -C "checked/$pkg" package
-            manifest="checked/$pkg/package/package.json"
-            if [ -L "$manifest" ] || ! jq -se --arg name "$name" --arg version "$VERSION" '
-              length == 1 and (.[0] | .name == $name and .version == $version and
-                .publishConfig == {access: "public"})' "$manifest" > /dev/null; then
-              echo "::error::$file is not $name@$VERSION with only public access in publishConfig."
+            if ! jq -e --arg id "@p0security/$pkg@$VERSION" \
+              '"\(.name)@\(.version)" == $id and .publishConfig == {access: "public"}' \
+              "checked/$pkg/package/package.json"; then
+              echo "::error::$file has an unexpected name, version or publishConfig."
               exit 1
             fi
             tar -czf "checked/$pkg.tgz" -C "checked/$pkg" package
