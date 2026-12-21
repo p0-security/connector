@@ -187,14 +187,18 @@ jobs:
         run: yarn :pack
 
       # The upload passes with any one tarball, and a dry run stops after it.
+      # This catches mistakes only: the build ran in this job, so the publish
+      # job checks again.
       - name: Both packages are packed
         run: |
           for pkg in connector-core connector-sdk; do
             name="@p0security/$pkg"
             file="npm-packages/@p0security-$pkg-$VERSION.tgz"
             manifest=$(tar -xOzf "$file" package/package.json)
-            if [ "$(jq -r '.name + "@" + .version' <<< "$manifest")" != "$name@$VERSION" ]; then
-              echo "::error::$file does not hold $name@$VERSION."
+            if ! jq -se --arg name "$name" --arg version "$VERSION" '
+              length == 1 and (.[0] | .name == $name and .version == $version and
+                .publishConfig == {access: "public"})' <<< "$manifest" > /dev/null; then
+              echo "::error::$file is not $name@$VERSION with only public access in publishConfig."
               exit 1
             fi
           done
@@ -213,7 +217,8 @@ jobs:
   # repository, release.yaml and the npm-publish environment, and exchanges
   # the job's OIDC token for a short-lived publish credential. The job checks
   # out no code and installs nothing, so only the steps below can request the
-  # token. The npm-publish environment admits only main, so a run from a
+  # token, and it checks the tarballs so that their npm settings cannot
+  # redirect it. The npm-publish environment admits only main, so a run from a
   # branch, even one that edits this file, gets no credential.
   npm-publish:
     name: Publish to NPM
@@ -240,17 +245,26 @@ jobs:
           package-manager-cache: false
 
       # Checks both before publishing either, because a version on NPM cannot
-      # be replaced.
-      - name: Both packages are here
+      # be replaced. The build could have crafted these tarballs:
+      # - publishConfig can hold any npm setting, such as a proxy that would
+      #   receive the OIDC token, so only public access is allowed.
+      # - npm could read another manifest than the one checked here, so this
+      #   unpacks package/ and publishes a tarball made from what it checked.
+      - name: Both packages are safe to publish
         run: |
           for pkg in connector-core connector-sdk; do
             name="@p0security/$pkg"
             file="npm-packages/@p0security-$pkg-$VERSION.tgz"
-            manifest=$(tar -xOzf "$file" package/package.json)
-            if [ "$(jq -r '.name + "@" + .version' <<< "$manifest")" != "$name@$VERSION" ]; then
-              echo "::error::$file does not hold $name@$VERSION."
+            mkdir -p "checked/$pkg"
+            tar -xzf "$file" -C "checked/$pkg" package
+            manifest="checked/$pkg/package/package.json"
+            if [ -L "$manifest" ] || ! jq -se --arg name "$name" --arg version "$VERSION" '
+              length == 1 and (.[0] | .name == $name and .version == $version and
+                .publishConfig == {access: "public"})' "$manifest" > /dev/null; then
+              echo "::error::$file is not $name@$VERSION with only public access in publishConfig."
               exit 1
             fi
+            tar -czf "checked/$pkg.tgz" -C "checked/$pkg" package
           done
 
       # Core first, because the SDK depends on it. A version already on NPM
@@ -263,7 +277,8 @@ jobs:
             if npm view "$name@$VERSION" version > /dev/null 2>&1; then
               echo "$name@$VERSION is already on NPM."
             else
-              npm publish "npm-packages/@p0security-$pkg-$VERSION.tgz" --access public
+              # Without ./, npm reads the path as a GitHub repository.
+              npm publish "./checked/$pkg.tgz" --access public
             fi
           done
 

@@ -56,7 +56,7 @@ in:
 - **commit**: the pull request's merge commit. Left empty, it releases `main`'s tip. An `npm` release
   accepts only the tip, because NPM's provenance names the commit the run started on.
 - **dry-run**: tick it to run every check without publishing or tagging. An `npm` dry run still packs
-  both packages, and the run's `npm-packages` artifact holds the tarballs it would publish.
+  both packages, and the run's `npm-packages` artifact holds the files it would publish.
 
 Or from a terminal:
 
