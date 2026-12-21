@@ -53,8 +53,10 @@ in:
 
 - **tag-prefix**: `connector` or `npm`.
 - **version**: the version the pull request set, such as `1.1.0`.
-- **commit**: the pull request's merge commit. Left empty, it releases `main`'s tip.
-- **dry-run**: tick it to run every check without publishing or tagging.
+- **commit**: the pull request's merge commit. Left empty, it releases `main`'s tip. An `npm` release
+  accepts only the tip, because NPM's provenance names the commit the run started on.
+- **dry-run**: tick it to run every check without publishing or tagging. An `npm` dry run still packs
+  both packages, and the run's `npm-packages` artifact holds the files it would publish.
 
 Or from a terminal:
 
@@ -65,13 +67,18 @@ gh workflow run release.yaml -f tag-prefix=connector -f version=1.1.0 -f commit=
 ### 3. What the workflow does
 
 1. Checks that the run started from `main`, the commit is on `main`, every `package.json` for the tag
-   prefix is at the version, and the tag is free and above the last tag with that prefix.
+   prefix is at the version, and the tag is free and above the last tag with that prefix. For `npm`,
+   also checks that the commit is the one the run started on.
 2. Runs the lint and test workflows at the commit.
 3. Ships the release:
    - `connector`: confirms every image in [`docker.yaml`](.github/workflows/docker.yaml) is on Docker
      Hub at `sha-<7 hex>` of the commit, and lists each image's digest in the run summary for the app's
      release catalog. It builds nothing: the merge to `main` already did. `latest` does not move.
-   - `npm`: builds and publishes `connector-core`, then `connector-sdk`.
+   - `npm`: one job builds and packs `connector-core` and `connector-sdk`. A second job, in the
+     `npm-publish` environment, publishes the tarballs with
+     [NPM trusted publishing](https://docs.npmjs.com/trusted-publishers), `connector-core` first.
+     It checks out no code and installs nothing, because it is the only job that can get an NPM
+     publish credential.
 4. Pushes the tag at the commit.
 
 It creates no GitHub Release.
@@ -80,14 +87,18 @@ It creates no GitHub Release.
 
 Nothing is final until the tag exists, so most failures are fixed and run again with the same
 version. To run again, open the Release run and choose **Re-run failed jobs**, or start a new run.
+Once an `npm` release has published a package, only re-run it: a new run would build and tag `main`'s
+current tip, which may not be the commit already on NPM.
 
 | Fails at                   | Cause                                                                                | Fix                                                                                |
 | -------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| Check the release          | The run did not start from `main`                                                    | Start it again from `main`. **commit** can still name an older `main` commit.      |
+| Check the release          | The run did not start from `main`                                                    | Start it again from `main`.                                                        |
 | Check the release          | A `package.json` is wrong, or the version is not above the last tag with that prefix | Fix it in a pull request, then release the new merge commit with the same version. |
+| Check the release          | An `npm` release names a commit other than the one the run started on                | Start a new run with **commit** empty.                                             |
 | Lint or test               | A bug at that commit                                                                 | Merge a fix, then release the new merge commit with the same version.              |
 | Check the connector images | The commit's Deploy run failed, or a later merge cancelled it                        | Release a later `main` commit whose Deploy run finished, with the same version.    |
 | Publish to NPM             | One package published and the other did not                                          | Re-run failed jobs. A version already on NPM is skipped.                           |
+| Publish to NPM             | `ENEEDAUTH` or a 404 from `npm publish`                                              | Check the package's trusted publisher on NPM against the settings below.           |
 | Publish to NPM             | The fix changes a package that is already on NPM                                     | NPM versions cannot be replaced. Set the next version in a pull request.           |
 | Tag the release            | The push failed                                                                      | Re-run failed jobs. A tag already on the same commit counts as done.               |
 
@@ -95,8 +106,14 @@ Once a tag is pushed, never move or delete it. Fix a released bug in the next ve
 
 ### Repository settings
 
-- The `NPM_AUTH_TOKEN` repository secret: an npm automation token with publish rights to the
-  `@p0security` scope.
+- The `npm-publish` environment, with no secrets. Its deployment branch rule admits only `main`. A
+  run from another branch then cannot publish, even if the branch edits `release.yaml`. If the edit
+  removes the environment, the job runs but NPM refuses the credential, because the trusted
+  publisher names the environment.
+- A trusted publisher on NPM for each of `@p0security/connector-core` and
+  `@p0security/connector-sdk` (package **Settings → Trusted Publisher → GitHub Actions**):
+  organization `p0-security`, repository `connector`, workflow `release.yaml`, environment
+  `npm-publish`.
 - The `docker-publish` environment, which already holds the Docker Hub secrets for `docker.yaml`. It
   only admits `main`, which is why a release must start from `main`.
 - `github-actions[bot]` must be able to push `connector/v*` and `npm/v*` tags if a ruleset covers

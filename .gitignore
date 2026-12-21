@@ -7,3 +7,4 @@
 /.yarn/
 *.tsbuildinfo
 yarn.lock
+/npm-packages/
