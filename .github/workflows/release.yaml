@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       commit:
-        description: The main commit to release. Defaults to main's tip.
+        description: The main commit to release. Defaults to main's tip, the only commit npm accepts.
         required: false
         type: string
       dry-run:
@@ -72,6 +72,12 @@ jobs:
           fi
           if ! git merge-base --is-ancestor "$sha" origin/main; then
             echo "::error::$sha is not on main."
+            exit 1
+          fi
+          # NPM's provenance names the commit the run started on, whatever
+          # commit the packages were built from.
+          if [ "$TAG_PREFIX" = npm ] && [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::An npm release must be the commit the run started on, $GITHUB_SHA, not $sha."
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -169,6 +175,7 @@ jobs:
     # time, and the packages build without them.
     env:
       YARN_ENABLE_SCRIPTS: "false"
+      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -178,6 +185,19 @@ jobs:
 
       - name: Pack
         run: yarn :pack
+
+      # The upload passes with any one tarball, and a dry run stops after it.
+      - name: Both packages are packed
+        run: |
+          for pkg in connector-core connector-sdk; do
+            name="@p0security/$pkg"
+            file="npm-packages/@p0security-$pkg-$VERSION.tgz"
+            manifest=$(tar -xOzf "$file" package/package.json)
+            if [ "$(jq -r '.name + "@" + .version' <<< "$manifest")" != "$name@$VERSION" ]; then
+              echo "::error::$file does not hold $name@$VERSION."
+              exit 1
+            fi
+          done
 
       - name: Node version
         id: node
@@ -219,10 +239,9 @@ jobs:
           node-version: ${{ needs.npm-pack.outputs.node-version }}
           package-manager-cache: false
 
-      # Core first, because the SDK depends on it. A version already on NPM
-      # is skipped, so a re-run after a partial publish finishes the other
-      # package.
-      - name: Publish
+      # Checks both before publishing either, because a version on NPM cannot
+      # be replaced.
+      - name: Both packages are here
         run: |
           for pkg in connector-core connector-sdk; do
             name="@p0security/$pkg"
@@ -232,10 +251,19 @@ jobs:
               echo "::error::$file does not hold $name@$VERSION."
               exit 1
             fi
+          done
+
+      # Core first, because the SDK depends on it. A version already on NPM
+      # is skipped, so a re-run after a partial publish finishes the other
+      # package.
+      - name: Publish
+        run: |
+          for pkg in connector-core connector-sdk; do
+            name="@p0security/$pkg"
             if npm view "$name@$VERSION" version > /dev/null 2>&1; then
               echo "$name@$VERSION is already on NPM."
             else
-              npm publish "$file" --access public
+              npm publish "npm-packages/@p0security-$pkg-$VERSION.tgz" --access public
             fi
           done
 

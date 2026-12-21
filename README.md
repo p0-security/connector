@@ -53,7 +53,8 @@ in:
 
 - **tag-prefix**: `connector` or `npm`.
 - **version**: the version the pull request set, such as `1.1.0`.
-- **commit**: the pull request's merge commit. Left empty, it releases `main`'s tip.
+- **commit**: the pull request's merge commit. Left empty, it releases `main`'s tip. An `npm` release
+  accepts only the tip, because NPM's provenance names the commit the run started on.
 - **dry-run**: tick it to run every check without publishing or tagging. An `npm` dry run still packs
   both packages, and the run's `npm-packages` artifact holds the tarballs it would publish.
 
@@ -66,7 +67,8 @@ gh workflow run release.yaml -f tag-prefix=connector -f version=1.1.0 -f commit=
 ### 3. What the workflow does
 
 1. Checks that the run started from `main`, the commit is on `main`, every `package.json` for the tag
-   prefix is at the version, and the tag is free and above the last tag with that prefix.
+   prefix is at the version, and the tag is free and above the last tag with that prefix. For `npm`,
+   also checks that the commit is the one the run started on.
 2. Runs the lint and test workflows at the commit.
 3. Ships the release:
    - `connector`: confirms every image in [`docker.yaml`](.github/workflows/docker.yaml) is on Docker
@@ -85,11 +87,14 @@ It creates no GitHub Release.
 
 Nothing is final until the tag exists, so most failures are fixed and run again with the same
 version. To run again, open the Release run and choose **Re-run failed jobs**, or start a new run.
+Once an `npm` release has published a package, only re-run it: a new run would build and tag `main`'s
+current tip, which may not be the commit already on NPM.
 
 | Fails at                   | Cause                                                                                | Fix                                                                                |
 | -------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| Check the release          | The run did not start from `main`                                                    | Start it again from `main`. **commit** can still name an older `main` commit.      |
+| Check the release          | The run did not start from `main`                                                    | Start it again from `main`.                                                        |
 | Check the release          | A `package.json` is wrong, or the version is not above the last tag with that prefix | Fix it in a pull request, then release the new merge commit with the same version. |
+| Check the release          | An `npm` release names a commit other than the one the run started on                | Start a new run with **commit** empty.                                             |
 | Lint or test               | A bug at that commit                                                                 | Merge a fix, then release the new merge commit with the same version.              |
 | Check the connector images | The commit's Deploy run failed, or a later merge cancelled it                        | Release a later `main` commit whose Deploy run finished, with the same version.    |
 | Publish to NPM             | One package published and the other did not                                          | Re-run failed jobs. A version already on NPM is skipped.                           |
