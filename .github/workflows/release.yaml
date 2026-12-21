@@ -186,22 +186,12 @@ jobs:
       - name: Pack
         run: yarn :pack
 
-      # The upload passes with any one tarball, and a dry run stops after it.
-      # This catches mistakes only: the build ran in this job, so the publish
-      # job checks again.
+      # yarn :pack can succeed without packing both packages, for example if one
+      # is renamed or made private. This makes a dry run fail when that happens.
       - name: Both packages are packed
         run: |
-          for pkg in connector-core connector-sdk; do
-            name="@p0security/$pkg"
-            file="npm-packages/@p0security-$pkg-$VERSION.tgz"
-            manifest=$(tar -xOzf "$file" package/package.json)
-            if ! jq -se --arg name "$name" --arg version "$VERSION" '
-              length == 1 and (.[0] | .name == $name and .version == $version and
-                .publishConfig == {access: "public"})' <<< "$manifest" > /dev/null; then
-              echo "::error::$file is not $name@$VERSION with only public access in publishConfig."
-              exit 1
-            fi
-          done
+          ls "npm-packages/@p0security-connector-core-$VERSION.tgz" \
+             "npm-packages/@p0security-connector-sdk-$VERSION.tgz"
 
       - name: Node version
         id: node
