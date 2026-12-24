@@ -8,3 +8,5 @@ import type { connectorRouter } from "./router.ts";
 
 export { connectorRouter } from "./router.ts";
 export type EntraAgentIdAiConnectorRouter = typeof connectorRouter;
+
+export { spec as agenticIdentitySpec } from "./accesses/agentic-identity/definition.ts";
