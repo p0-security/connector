@@ -6,6 +6,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentIdentity, EntraApi } from "../../../graph/api.ts";
+import { REPLICATION_DELAYS_MS } from "../../../graph/replication.ts";
 import {
   MAX_AGENT_IDENTITIES_PER_BLUEPRINT,
   newAgenticIdentityPrimitives,
@@ -360,12 +361,44 @@ describe("deleteUser", () => {
     );
   });
 
-  it("succeeds when the identity goes between the read and the delete", async () => {
+  it("deletes again when Graph first answers that an identity it just showed is absent", async () => {
+    api.deleteAgentIdentity
+      .mockResolvedValueOnce("absent")
+      .mockResolvedValue("deleted");
+
+    await perimeter.deleteUser(CONTEXT, APP_ID, BODY);
+
+    expect(api.deleteAgentIdentity.mock.calls).toEqual([
+      [OBJECT_ID],
+      [OBJECT_ID],
+    ]);
+    expect(waitFor).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts the identity as gone only when every delete answers absent", async () => {
     api.deleteAgentIdentity.mockResolvedValue("absent");
 
     await expect(
       perimeter.deleteUser(CONTEXT, APP_ID, BODY)
     ).resolves.toBeUndefined();
+
+    expect(waitFor.mock.calls.flat()).toEqual(REPLICATION_DELAYS_MS);
+    expect(api.deleteAgentIdentity).toHaveBeenCalledTimes(
+      REPLICATION_DELAYS_MS.length + 1
+    );
+  });
+
+  it("throws when a retried delete fails", async () => {
+    api.deleteAgentIdentity
+      .mockResolvedValueOnce("absent")
+      .mockRejectedValue(graphError(403));
+
+    const data = await errorData(() =>
+      perimeter.deleteUser(CONTEXT, APP_ID, BODY)
+    );
+
+    expect(data.type).toBe("insufficient_privileges");
+    expect(api.deleteAgentIdentity).toHaveBeenCalledTimes(2);
   });
 
   it.each([

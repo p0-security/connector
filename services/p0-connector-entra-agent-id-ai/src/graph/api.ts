@@ -48,8 +48,8 @@ export type NewAgentIdentity = {
  * perimeter's primitives can be exercised against a double.
  *
  * Reads answer `undefined` on 404. The delete answers `"absent"` on 404, which
- * every caller here counts as done. Every other failure propagates as the
- * SDK's `GraphError`.
+ * may only mean that Graph hasn't replicated the identity yet. Every other
+ * failure propagates as the SDK's `GraphError`.
  *
  * IDs are interpolated into paths as given. Callers must check an
  * ID's shape before passing it.

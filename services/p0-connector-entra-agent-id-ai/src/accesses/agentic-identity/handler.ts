@@ -283,18 +283,28 @@ export const newAgenticIdentityPrimitives = (
         );
         return;
       }
-      for (const target of targets) {
-        const result = await callGraph(
-          () => api.deleteAgentIdentity(target.id),
-          { ...payload, appId: target.appId }
-        );
-        log.info(
-          { appId: target.appId },
-          result === "deleted"
-            ? "deleted the agent identity"
-            : "the agent identity was already gone when the delete ran"
-        );
-      }
+      // Graph just showed each target, so a 404 may come from a replica that
+      // hasn't seen it yet, and counts as gone only if it lasts. The deletes
+      // run together so that duplicates don't add to the wait: P0's lock on
+      // the grant lasts 60 seconds.
+      await Promise.all(
+        targets.map(async (target) => {
+          const result = await callGraph(
+            () =>
+              untilReplicated(async () => {
+                const answer = await api.deleteAgentIdentity(target.id);
+                return answer === "absent" ? undefined : answer;
+              }, waitFor),
+            { ...payload, appId: target.appId }
+          );
+          log.info(
+            { appId: target.appId },
+            result === "deleted"
+              ? "deleted the agent identity"
+              : "the agent identity was already gone when the delete ran"
+          );
+        })
+      );
     },
 
     /** Always throws.
