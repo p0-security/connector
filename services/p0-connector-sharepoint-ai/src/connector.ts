@@ -8,3 +8,5 @@ import type { connectorRouter } from "./router.ts";
 
 export { connectorRouter } from "./router.ts";
 export type SharePointAiConnectorRouter = typeof connectorRouter;
+
+export { spec as siteSpec } from "./accesses/site/definition.ts";
