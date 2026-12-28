@@ -168,12 +168,27 @@ with `role`.
 
 ## The `force-merge` access
 
-The policy is `{ repo, branch, allowed }`: a repository's bare name, one of
-its branches, and whether the user is on the branch's bypass list, the users,
-teams and apps that can merge without the pull request reviews the branch's
-protection requires. A grant sends `true`. A revoke sends what P0 read with
-the `bypass-allowance` lookup when it staged the request, so `false` unless
-the user was already on the list.
+The policy is `{ repo, branch, lists, onLists }`: a repository's bare name,
+one of its branches, the bypass lists to change, and whether to leave the user
+on them. A bypass list says who can merge without what guards the branch, and
+there are two kinds:
+
+- `rule`, the list of the branch's own protection rule. It covers the pull
+  request reviews the rule requires, and nothing else in it.
+- A ruleset's, named by the ruleset's id. It covers every rule in the ruleset,
+  status checks included, on every branch the ruleset matches.
+
+P0 reads the branch's lists with the `bypass-list` lookup when it stages a
+request, and keeps the ones the user isn't on. It sends the same ones with
+`onLists: true` on the grant and `false` on the revoke, so a place the user
+already had is never touched. A revoke goes by the ids alone, so it takes the
+user off a ruleset that no longer covers the branch or isn't enforced any more.
+
+`{ repo, branch, allowed }` is the policy from before rulesets, for the `rule`
+list alone. A grant sends `true`, and a revoke what the `bypass-allowance`
+lookup read at stage. Apps older than the ruleset support still send it.
+
+For the `rule` list:
 
 - **Only a branch with a rule of its own.** GitHub applies a protection rule
   whose pattern is the branch's exact name ahead of any wildcard rule that
@@ -192,25 +207,57 @@ the user was already on the list.
   else, so the branch's other review settings stay. It then reads the list
   back, and writes again if someone else's change landed in between and
   dropped it, up to three times before failing with `change_not_kept`.
-- **Org members only.** A grant checks that the user is an active org member
-  first, like the other accesses. A change to the list never invites anyone.
 - **GitHub can refuse the change.** It answers 422 for a user without write
   access to the repository, and for a list over its limit of 100 users, teams
   and apps in all. That's reported as `bypass_change_refused`, quoting
   GitHub.
 
-A revoke works for anyone. It succeeds without a change when the branch has
-no rule of its own or no required reviews any more, since the list P0 added to
-went with them. A branch that's gone while its rule is still there fails with
-`rule_outlived_branch`: REST can't change a rule's list without its branch.
+For a ruleset's list:
 
-Reads take `administration: read` on the one repository, and a change
-`administration: write`, like a role change.
+- **Only the repository's own rulesets.** Changing one that's set on the
+  organization or the enterprise takes a permission on the organization, which
+  the app doesn't ask for. A branch whose reviews such a ruleset requires is
+  refused with `org_ruleset`. One that doesn't require reviews is left alone,
+  and still applies.
+- **Every one that can hold up a merge.** A pull request has to pass every
+  ruleset on its branch, so a grant covers each one, whether or not it
+  requires reviews. A ruleset with nothing but `creation`, `deletion` and
+  `non_fast_forward` rules is left out, since those never hold up a merge.
+- **Pull requests only.** The user is an entry of their own, by their GitHub
+  user id, with `bypass_mode: pull_request`. A push straight to the branch
+  still has to follow the ruleset.
+- **The list is read, changed and written back whole**, like a rule's, with
+  `PUT /repos/{owner}/{repo}/rulesets/{ruleset_id}` and `bypass_actors` alone.
+  GitHub leaves the list out for a token that can't change the ruleset. That
+  fails, since taking it for an empty list would drop everyone on it.
 
-Its `list` answers four queries: `bypass-allowance` (whether one user is on
-one branch's list, `[]` or one item, given `repo`, `branch` and `login`),
-`protected-branch` (the branches of one `repo` with a rule of their own,
-keyed by name), and the `member` and `account` lookups it shares with `role`.
+For both, only an active org member can be put on a list, like the other
+accesses. A change to a list never invites anyone.
+
+A revoke works for anyone. It succeeds without a change when the ruleset is
+gone, or the branch has no rule of its own or no required reviews any more,
+since the list P0 added to went with them. A branch that's gone while its rule
+is still there fails with `rule_outlived_branch`: REST can't change a rule's
+list without its branch. A revoke that can't change one list still takes the
+user off the others before it fails.
+
+Protection rule reads take `administration: read` on the one repository, and
+ruleset reads `metadata: read`. A change takes `administration: write`, like a
+role change, and so does reading a ruleset's bypass list.
+
+Its `list` answers these queries, and the `member` and `account` lookups it
+shares with `role`:
+
+- `bypass-list`: the lists that guard one branch, keyed by `rule` or the
+  ruleset's id, with `"true"` or `"false"` for whether the user is on it, given
+  `repo`, `branch` and `login`.
+- `guarded-branch`: the branches of one `repo` that a protection rule or a
+  ruleset names, keyed by name. `typed`, what the requestor has typed, is
+  listed too when it's a branch that access can be granted on. The app can't
+  read the repository's branches, so that's how one that only a wildcard
+  pattern covers is found.
+- `bypass-allowance` and `protected-branch`: the same for the `rule` list
+  alone, for apps older than the ruleset support.
 
 ## The customer app's permissions
 

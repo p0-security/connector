@@ -336,8 +336,8 @@ export const fetchAccountByLogin = (token: string, login: string) =>
   fetchAccount(token, `/users/${segment(login)}`);
 
 /**
- * `GET /repos/{owner}/{repo}`: the repository's immutable id and its current
- * name, or `undefined` on a 404.
+ * `GET /repos/{owner}/{repo}`: the repository's immutable id, its current name
+ * and its default branch, or `undefined` on a 404.
  *
  * GitHub answers a renamed repository's old name with a redirect to the
  * repository's id, which `fetch` follows, so the old name still finds it. A
@@ -347,15 +347,23 @@ export const fetchRepository = async (
   token: string,
   org: string,
   repo: string
-): Promise<{ id: number; name: string } | undefined> => {
+): Promise<{ id: number; name: string; defaultBranch: string } | undefined> => {
   try {
     const { data } = await githubRequest({
       method: "GET",
       path: `/repos/${segment(org)}/${segment(repo)}`,
       token,
-      schema: z.object({ id: z.number(), name: z.string() }),
+      schema: z.object({
+        id: z.number(),
+        name: z.string(),
+        default_branch: z.string(),
+      }),
     });
-    return { id: data.id, name: data.name };
+    return {
+      id: data.id,
+      name: data.name,
+      defaultBranch: data.default_branch,
+    };
   } catch (error) {
     if (isNotFound(error)) return undefined;
     throw error;
@@ -739,6 +747,184 @@ export const patchBypassAllowances = async (
     path: `${branchProtectionPath(org, repo, branch)}/required_pull_request_reviews`,
     token,
     body: { bypass_pull_request_allowances: allowances },
+    schema: z.unknown(),
+  });
+};
+
+const rulesetsPath = (org: string, repo: string) =>
+  `/repos/${segment(org)}/${segment(repo)}/rulesets`;
+
+/** A rule that applies to a branch, and the ruleset it comes from. */
+export type BranchRule = {
+  type: string;
+  /** Whether it's a `pull_request` rule that asks for someone's approval. */
+  requiresReviews: boolean;
+  rulesetId: number;
+  /** Where the ruleset is set, such as `Repository` or `Organization`. */
+  rulesetSourceType: string;
+};
+
+/**
+ * `GET /repos/{owner}/{repo}/rules/branches/{branch}`: one page of the active
+ * rules that apply to the branch, from the repository's rulesets and from the
+ * ones set above it. Rules that aren't enforced are left out. The branch
+ * doesn't have to exist.
+ */
+export const listBranchRules = async (
+  token: string,
+  org: string,
+  repo: string,
+  branch: string,
+  page: number,
+  perPage: number
+): Promise<BranchRule[]> => {
+  const { data } = await githubRequest({
+    method: "GET",
+    path: `/repos/${segment(org)}/${segment(repo)}/rules/branches/${segment(branch)}?${new URLSearchParams(
+      {
+        per_page: String(perPage),
+        page: String(page),
+      }
+    ).toString()}`,
+    token,
+    schema: z.array(
+      z.object({
+        type: z.string(),
+        ruleset_id: z.number(),
+        ruleset_source_type: z.string(),
+        parameters: z
+          .object({
+            required_approving_review_count: z.number().optional(),
+            require_code_owner_review: z.boolean().optional(),
+            required_reviewers: z.array(z.unknown()).optional(),
+          })
+          .nullish(),
+      })
+    ),
+  });
+  return data.map(({ type, parameters, ruleset_id, ruleset_source_type }) => ({
+    type,
+    requiresReviews:
+      type === "pull_request" &&
+      ((parameters?.required_approving_review_count ?? 0) > 0 ||
+        (parameters?.require_code_owner_review ?? false) ||
+        (parameters?.required_reviewers ?? []).length > 0),
+    rulesetId: ruleset_id,
+    rulesetSourceType: ruleset_source_type,
+  }));
+};
+
+/**
+ * `GET /repos/{owner}/{repo}/rulesets`: the ids of one page of the
+ * repository's own branch rulesets, and whether each is enforced. The ones
+ * set above the repository are left out.
+ */
+export const listRulesets = async (
+  token: string,
+  org: string,
+  repo: string,
+  page: number,
+  perPage: number
+): Promise<{ id: number; active: boolean }[]> => {
+  const { data } = await githubRequest({
+    method: "GET",
+    path: `${rulesetsPath(org, repo)}?${new URLSearchParams({
+      includes_parents: "false",
+      targets: "branch",
+      per_page: String(perPage),
+      page: String(page),
+    }).toString()}`,
+    token,
+    schema: z.array(z.object({ id: z.number(), enforcement: z.string() })),
+  });
+  return data.map(({ id, enforcement }) => ({
+    id,
+    active: enforcement === "active",
+  }));
+};
+
+/**
+ * An entry on a ruleset's bypass list, in GitHub's own fields. A field the
+ * connector doesn't know is kept, so writing an entry back doesn't change it.
+ */
+const bypassActorSchema = z.looseObject({
+  actor_id: z.number().nullish(),
+  actor_type: z.string(),
+  bypass_mode: z.string().optional(),
+});
+
+export type BypassActor = z.infer<typeof bypassActorSchema>;
+
+export type Ruleset = {
+  name: string;
+  /**
+   * The refs it covers: `refs/heads/<branch>`, a wildcard pattern of the same
+   * form, `~DEFAULT_BRANCH` or `~ALL`.
+   */
+  includedRefs: string[];
+  ruleTypes: string[];
+  /** `undefined` when GitHub doesn't show the list to the token. */
+  bypassActors: BypassActor[] | undefined;
+};
+
+/**
+ * `GET /repos/{owner}/{repo}/rulesets/{ruleset_id}`: one ruleset, or
+ * `undefined` on a 404. GitHub leaves the bypass list out for a token that
+ * can't change the ruleset.
+ */
+export const fetchRuleset = async (
+  token: string,
+  org: string,
+  repo: string,
+  rulesetId: string
+): Promise<Ruleset | undefined> => {
+  try {
+    const { data } = await githubRequest({
+      method: "GET",
+      path: `${rulesetsPath(org, repo)}/${segment(rulesetId)}`,
+      token,
+      schema: z.object({
+        name: z.string(),
+        conditions: z
+          .object({
+            ref_name: z
+              .object({ include: z.array(z.string()).optional() })
+              .optional(),
+          })
+          .nullish(),
+        rules: z.array(z.object({ type: z.string() })).optional(),
+        bypass_actors: z.array(bypassActorSchema).optional(),
+      }),
+    });
+    return {
+      name: data.name,
+      includedRefs: data.conditions?.ref_name?.include ?? [],
+      ruleTypes: (data.rules ?? []).map(({ type }) => type),
+      bypassActors: data.bypass_actors,
+    };
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+};
+
+/**
+ * `PUT /repos/{owner}/{repo}/rulesets/{ruleset_id}`, with the bypass list
+ * alone, so the ruleset's rules and the branches it covers stay as they are.
+ * GitHub replaces the whole list with the one sent.
+ */
+export const putRulesetBypassActors = async (
+  token: string,
+  org: string,
+  repo: string,
+  rulesetId: string,
+  bypassActors: BypassActor[]
+): Promise<void> => {
+  await githubRequest({
+    method: "PUT",
+    path: `${rulesetsPath(org, repo)}/${segment(rulesetId)}`,
+    token,
+    body: { bypass_actors: bypassActors },
     schema: z.unknown(),
   });
 };
