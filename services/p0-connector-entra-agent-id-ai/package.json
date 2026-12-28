@@ -1,6 +1,6 @@
 {
   "name": "@p0security/p0-connector-entra-agent-id-ai",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "P0 Microsoft Entra Agent ID (AI) connector (Azure Container Apps)",
   "type": "module",
   "exports": {

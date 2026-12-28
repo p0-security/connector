@@ -1,6 +1,6 @@
 {
   "name": "@p0security/p0-connector-looker-ai",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "P0 Looker (Agentic) connector (GCP Cloud Run)",
   "type": "module",
   "exports": {
