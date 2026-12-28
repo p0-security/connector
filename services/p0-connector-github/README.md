@@ -265,6 +265,11 @@ shares with `role`:
   listed too when it's a branch that access can be granted on. The app can't
   read the repository's branches, so that's how one that only a wildcard
   pattern covers is found.
+- `ruleset-branch`: what else a grant on one `branch` of `repo` reaches. For
+  each of the repository's rulesets on that branch, it lists the branches and
+  patterns the ruleset covers, each with the ruleset's name as its value. `*`
+  is every branch. P0 checks its policies against them and shows them to
+  approvers.
 - `bypass-allowance` and `protected-branch`: the same for the `rule` list
   alone, for apps older than the ruleset support.
 

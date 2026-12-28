@@ -111,6 +111,9 @@ export const newGitHub = () => ({
   listRulesetBranches: vi
     .fn<GitHubClient["listRulesetBranches"]>()
     .mockResolvedValue([]),
+  fetchRulesetReach: vi
+    .fn<GitHubClient["fetchRulesetReach"]>()
+    .mockResolvedValue(null),
   fetchRulesetBypass: vi
     .fn<GitHubClient["fetchRulesetBypass"]>()
     .mockResolvedValue(null),

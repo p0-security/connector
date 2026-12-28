@@ -656,6 +656,50 @@ describe("list: bypass-list", () => {
   });
 });
 
+describe("list: ruleset-branch", () => {
+  const listReach = async () =>
+    await perimeter.list({
+      type: "ruleset-branch",
+      context: CREDENTIALS,
+      ...BRANCH,
+    });
+
+  it("lists what each of the repository's rulesets on the branch covers", async () => {
+    github.fetchBranchRulesets.mockResolvedValue([
+      newRuleset(RULESET),
+      newRuleset(OTHER_RULESET),
+    ]);
+    github.fetchRulesetReach.mockImplementation(async ({ rulesetId }) =>
+      rulesetId === RULESET
+        ? { name: "releases", branches: ["main", "release/*"] }
+        : { name: "everything", branches: ["main", "*"] }
+    );
+
+    await expect(listReach()).resolves.toEqual([
+      { key: "main", value: "releases" },
+      { key: "release/*", value: "releases" },
+      { key: "main", value: "everything" },
+      { key: "*", value: "everything" },
+    ]);
+    expect(github.fetchBranchRulesets).toHaveBeenCalledWith(BRANCH);
+  });
+
+  // A grant doesn't change the list of a ruleset set above the repository.
+  it("leaves out the organization's rulesets, and ones that are gone", async () => {
+    github.fetchBranchRulesets.mockResolvedValue([
+      newRuleset(RULESET),
+      newRuleset(OTHER_RULESET, { isRepositoryOwned: false }),
+    ]);
+
+    await expect(listReach()).resolves.toEqual([]);
+    expect(github.fetchRulesetReach).toHaveBeenCalledTimes(1);
+    expect(github.fetchRulesetReach).toHaveBeenCalledWith({
+      repo: "api",
+      rulesetId: RULESET,
+    });
+  });
+});
+
 describe("list: guarded-branch", () => {
   const listBranches = async (typed?: string) =>
     (

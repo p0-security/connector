@@ -79,6 +79,9 @@ const policy = z.union([
 // force-merge access can be granted on, `{ key: <branch>, value: <branch> }`.
 // `typed` is what the requestor has typed, which is listed too when it's such
 // a branch: a ruleset's wildcard pattern doesn't say which branches it covers.
+// `ruleset-branch` lists what a grant on one branch reaches: all that the
+// repository's rulesets on it cover, `{ key: <branch or pattern>, value:
+// <ruleset's name> }`, where `*` is every branch.
 //
 // `bypass-allowance` and `protected-branch` are what P0 asked before the
 // connector covered rulesets, for the branch's own protection rule alone:
@@ -97,6 +100,12 @@ const listerQuery = z.discriminatedUnion("type", [
     context: appCredentials,
     repo,
     typed: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("ruleset-branch"),
+    context: appCredentials,
+    repo,
+    branch,
   }),
   z.object({
     type: z.literal("bypass-allowance"),

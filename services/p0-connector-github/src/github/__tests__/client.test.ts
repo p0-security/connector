@@ -1404,6 +1404,65 @@ describe("listRulesetBranches", () => {
   });
 });
 
+describe("fetchRulesetReach", () => {
+  const RULESET = { repo: "api", rulesetId: "10000001" };
+
+  const covers = (includedRefs: string[], excludedRefs: string[] = []) =>
+    api.fetchRuleset.mockResolvedValue({
+      name: "releases",
+      includedRefs,
+      excludedRefs,
+      ruleTypes: ["pull_request"],
+      bypassActors: undefined,
+    });
+
+  beforeEach(() => {
+    api.fetchRepository.mockResolvedValue({
+      id: 1296269,
+      name: "api",
+      defaultBranch: "trunk",
+    });
+  });
+
+  it.each([
+    {
+      includes: ["refs/heads/develop", "refs/heads/release/*"],
+      excludes: [],
+      branches: ["develop", "release/*"],
+    },
+    { includes: ["~DEFAULT_BRANCH"], excludes: [], branches: ["trunk"] },
+    // The default branch is named too, so a P0 rule for it can match.
+    { includes: ["~ALL"], excludes: [], branches: ["trunk", "*"] },
+    { includes: ["~ALL"], excludes: ["~DEFAULT_BRANCH"], branches: ["*"] },
+    {
+      includes: ["refs/heads/release/*"],
+      excludes: ["refs/heads/release/1.*"],
+      branches: ["release/*"],
+    },
+  ])(
+    "names $branches for a ruleset with $includes but not $excludes",
+    async ({ includes, excludes, branches }) => {
+      covers(includes, excludes);
+
+      await expect(newClient().fetchRulesetReach(RULESET)).resolves.toEqual({
+        name: "releases",
+        branches,
+      });
+      expect(api.createInstallationToken).toHaveBeenCalledWith(
+        "signed-jwt",
+        42,
+        REPO_READ_SCOPE
+      );
+    }
+  );
+
+  it("returns null when the ruleset is gone", async () => {
+    api.fetchRuleset.mockResolvedValue(undefined);
+
+    await expect(newClient().fetchRulesetReach(RULESET)).resolves.toBeNull();
+  });
+});
+
 describe("fetchRulesetBypass", () => {
   const RULESET = { repo: "api", rulesetId: "10000001" };
 

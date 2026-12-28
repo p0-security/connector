@@ -11,6 +11,7 @@ import {
   type Installation,
   type Permissions,
   type Repository,
+  type Ruleset,
   type Team,
   type TeamRole,
   createInstallationToken,
@@ -230,8 +231,35 @@ const canBlockMerge = (ruleType: string) => !NON_MERGE_RULES.includes(ruleType);
 
 const BRANCH_REF_PREFIX = "refs/heads/";
 
-/** How a ruleset names the default branch, and every branch. */
-const DEFAULT_BRANCH_REFS = ["~DEFAULT_BRANCH", "~ALL"];
+/** How a ruleset names every branch. */
+const EVERY_BRANCH_REF = "~ALL";
+
+/** How a ruleset covers the default branch without its name. */
+const DEFAULT_BRANCH_REFS = ["~DEFAULT_BRANCH", EVERY_BRANCH_REF];
+
+const namesDefaultBranch = ({ includedRefs, excludedRefs }: Ruleset) =>
+  [...includedRefs, ...excludedRefs].some((ref) =>
+    DEFAULT_BRANCH_REFS.includes(ref)
+  );
+
+/**
+ * The refs a ruleset covers, with the default branch's own name for
+ * {@link DEFAULT_BRANCH_REFS}, and without the refs it leaves out by name.
+ */
+const toCoveredRefs = (
+  { includedRefs, excludedRefs }: Ruleset,
+  defaultBranch: string | undefined
+): string[] => {
+  const toRef = (ref: string) =>
+    defaultBranch !== undefined && DEFAULT_BRANCH_REFS.includes(ref)
+      ? `${BRANCH_REF_PREFIX}${defaultBranch}`
+      : ref;
+  const excluded = excludedRefs.map(toRef);
+  return includedRefs.map(toRef).filter((ref) => !excluded.includes(ref));
+};
+
+const toBranchName = (ref: string) =>
+  ref.startsWith(BRANCH_REF_PREFIX) ? ref.slice(BRANCH_REF_PREFIX.length) : ref;
 
 /** What GitHub's 404 for a branch's protection says when there's no such branch. */
 const isBranchMissing = (error: GitHubError) =>
@@ -289,6 +317,13 @@ export type BranchRuleset = {
 
 /** A ruleset's bypass list, with the ruleset's name for messages. */
 export type RulesetBypass = { name: string; actors: BypassActor[] };
+
+/** A ruleset's name, and the branches it covers. */
+export type RulesetReach = {
+  name: string;
+  /** Branches and wildcard patterns, and `*` for every branch. */
+  branches: string[];
+};
 
 type GitHubAppIdentity = {
   appId: string;
@@ -802,31 +837,44 @@ export const newGitHubClient = (identity: GitHubAppIdentity) => {
           .map(({ id }) => fetchRuleset(token, org, repo, String(id)))
       );
       const guarding = rulesets.filter(
-        (ruleset) => ruleset?.ruleTypes.some(canBlockMerge) ?? false
+        (ruleset): ruleset is Ruleset =>
+          ruleset?.ruleTypes.some(canBlockMerge) ?? false
       );
-      const namesDefault = guarding.some((ruleset) =>
-        [
-          ...(ruleset?.includedRefs ?? []),
-          ...(ruleset?.excludedRefs ?? []),
-        ].some((name) => DEFAULT_BRANCH_REFS.includes(name))
-      );
-      const repository = namesDefault
+      const repository = guarding.some(namesDefaultBranch)
         ? await fetchRepository(token, org, repo)
         : undefined;
-      const toBranchRef = (name: string) =>
-        repository && DEFAULT_BRANCH_REFS.includes(name)
-          ? `${BRANCH_REF_PREFIX}${repository.defaultBranch}`
-          : name;
-      return guarding.flatMap((ruleset) => {
-        const excluded = (ruleset?.excludedRefs ?? []).map(toBranchRef);
-        return (ruleset?.includedRefs ?? [])
-          .map(toBranchRef)
-          .filter(
-            (name) =>
-              name.startsWith(BRANCH_REF_PREFIX) && !excluded.includes(name)
-          )
-          .map((name) => name.slice(BRANCH_REF_PREFIX.length));
-      });
+      return guarding
+        .flatMap((ruleset) => toCoveredRefs(ruleset, repository?.defaultBranch))
+        .filter((ref) => ref.startsWith(BRANCH_REF_PREFIX))
+        .map(toBranchName);
+    },
+
+    /**
+     * What one of `repo`'s own rulesets covers, or `null` when it's gone.
+     *
+     * A pattern that the ruleset leaves out isn't taken off the ones it
+     * covers, so this can name more than the ruleset covers.
+     */
+    fetchRulesetReach: async (ref: {
+      repo: string;
+      rulesetId: string;
+    }): Promise<RulesetReach | null> => {
+      const { repo, rulesetId } = ref;
+      const token = await repoReadToken(repo);
+      const ruleset = await fetchRuleset(token, org, repo, rulesetId);
+      if (!ruleset) return null;
+      const repository = namesDefaultBranch(ruleset)
+        ? await fetchRepository(token, org, repo)
+        : undefined;
+      const named = toCoveredRefs(ruleset, repository?.defaultBranch).map(
+        toBranchName
+      );
+      return {
+        name: ruleset.name,
+        branches: ruleset.includedRefs.includes(EVERY_BRANCH_REF)
+          ? [...named, "*"]
+          : named,
+      };
     },
 
     /** Who can bypass the ruleset, or `null` when it's gone. */

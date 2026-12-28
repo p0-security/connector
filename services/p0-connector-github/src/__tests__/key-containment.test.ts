@@ -250,6 +250,10 @@ const OPERATIONS: [string, Operation][] = [
     "list guarded branches",
     listForForceMerge({ type: "guarded-branch", repo: "api", typed: "main" }),
   ],
+  [
+    "list what a branch's rulesets cover",
+    listForForceMerge({ type: "ruleset-branch", repo: "api", branch: "main" }),
+  ],
   ["grant force-merge", setBypass(true)],
   ["revoke force-merge", setBypass(false)],
   ["grant force-merge on every list", setBypassLists(true)],

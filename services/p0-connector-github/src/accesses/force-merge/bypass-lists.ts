@@ -97,6 +97,28 @@ export const fetchBypassLists = async (
   ];
 };
 
+/**
+ * What a grant on `branch` reaches through the repository's rulesets, each
+ * branch or pattern with the ruleset that covers it. A ruleset has one bypass
+ * list for all of its branches, so the grant isn't for `branch` alone.
+ */
+export const listRulesetReach = async (
+  github: GitHubClient,
+  { repo, branch }: BranchRef
+): Promise<{ covered: string; ruleset: string }[]> => {
+  const rulesets = await github.fetchBranchRulesets({ repo, branch });
+  const reaches = await Promise.all(
+    rulesets
+      .filter(({ isRepositoryOwned }) => isRepositoryOwned)
+      .map(({ rulesetId }) => github.fetchRulesetReach({ repo, rulesetId }))
+  );
+  return reaches.flatMap((reach) =>
+    reach
+      ? reach.branches.map((covered) => ({ covered, ruleset: reach.name }))
+      : []
+  );
+};
+
 /** Whether P0 can give force-merge access to the branch. */
 const verifyGrantable = async (
   github: GitHubClient,

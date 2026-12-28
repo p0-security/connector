@@ -33,6 +33,7 @@ import {
   hasAllowance,
   isActorFor,
   listGuardedBranches,
+  listRulesetReach,
 } from "./bypass-lists.ts";
 import {
   type BypassListId,
@@ -393,6 +394,17 @@ export const newForceMergePrimitives = (
           { org, repo }
         );
         return branches.map((name) => ({ key: name, value: name }));
+      }
+      case "ruleset-branch": {
+        const { repo, branch } = query;
+        const reached = await callGitHub(
+          () => listRulesetReach(github, { repo, branch }),
+          { org, repo }
+        );
+        return reached.map(({ covered, ruleset }) => ({
+          key: covered,
+          value: ruleset,
+        }));
       }
       case "bypass-allowance": {
         const { repo, branch, login } = query;

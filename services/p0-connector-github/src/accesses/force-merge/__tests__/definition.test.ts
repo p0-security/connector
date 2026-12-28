@@ -139,6 +139,16 @@ describe("listerQuery", () => {
     expect(spec.listerQuery(query)).toEqual(query);
   });
 
+  it("lists what one branch's rulesets cover", () => {
+    const query = {
+      type: "ruleset-branch",
+      context: CREDENTIALS,
+      repo: "api",
+      branch: "release/2026.10",
+    };
+    expect(spec.listerQuery(query)).toEqual(query);
+  });
+
   // It's what someone is typing, so it doesn't have to be a branch's name.
   it.each([undefined, "", "release/", "a b"])(
     "lists one repo's guarded branches, having typed %j",
