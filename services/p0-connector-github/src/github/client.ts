@@ -211,9 +211,20 @@ const TEAM_ROLE_OF = {
   MEMBER: "member",
 } as const satisfies Record<string, TeamRole>;
 
-// These only say who may create, delete or force-push a branch, so none of them
-// can hold up the merge of a pull request. Any other rule can.
-const NON_MERGE_RULES = ["creation", "deletion", "non_fast_forward"];
+// None of these can hold up the merge of a pull request. Any other rule can.
+const NON_MERGE_RULES = [
+  // Who may create, delete or force-push a branch.
+  "creation",
+  "deletion",
+  "non_fast_forward",
+  // A push ruleset's. GitHub lists them for every branch, but they're about
+  // what a push holds, and an entry on that ruleset's list can't be for pull
+  // requests only, as P0's is.
+  "file_extension_restriction",
+  "file_path_restriction",
+  "max_file_path_length",
+  "max_file_size",
+];
 
 const canBlockMerge = (ruleType: string) => !NON_MERGE_RULES.includes(ruleType);
 
@@ -265,7 +276,7 @@ const findInConnection = async <T>(
 type TeamMember = { teamId: string; login: string };
 
 /** A branch of one of the org's repositories, by name. */
-type BranchRef = { repo: string; branch: string };
+export type BranchRef = { repo: string; branch: string };
 
 /** An active ruleset that can hold up a merge into a branch. */
 export type BranchRuleset = {
@@ -773,7 +784,8 @@ export const newGitHubClient = (identity: GitHubAppIdentity) => {
     /**
      * The branches `repo`'s own active rulesets name, for the rulesets that
      * can hold up a merge: a branch's name, a wildcard pattern, or the default
-     * branch's name for a ruleset that covers it as such.
+     * branch's name for a ruleset that covers it as such. One that the same
+     * ruleset leaves out by name isn't listed.
      *
      * Listing the branches a pattern matches takes a permission to read the
      * repository's code, which the app doesn't ask for.
@@ -789,17 +801,32 @@ export const newGitHubClient = (identity: GitHubAppIdentity) => {
           .filter(({ active }) => active)
           .map(({ id }) => fetchRuleset(token, org, repo, String(id)))
       );
-      const refs = rulesets.flatMap((ruleset) =>
-        ruleset?.ruleTypes.some(canBlockMerge) ? ruleset.includedRefs : []
+      const guarding = rulesets.filter(
+        (ruleset) => ruleset?.ruleTypes.some(canBlockMerge) ?? false
       );
-      const named = refs
-        .filter((name) => name.startsWith(BRANCH_REF_PREFIX))
-        .map((name) => name.slice(BRANCH_REF_PREFIX.length));
-      if (!refs.some((name) => DEFAULT_BRANCH_REFS.includes(name))) {
-        return named;
-      }
-      const repository = await fetchRepository(token, org, repo);
-      return repository ? [repository.defaultBranch, ...named] : named;
+      const namesDefault = guarding.some((ruleset) =>
+        [
+          ...(ruleset?.includedRefs ?? []),
+          ...(ruleset?.excludedRefs ?? []),
+        ].some((name) => DEFAULT_BRANCH_REFS.includes(name))
+      );
+      const repository = namesDefault
+        ? await fetchRepository(token, org, repo)
+        : undefined;
+      const toBranchRef = (name: string) =>
+        repository && DEFAULT_BRANCH_REFS.includes(name)
+          ? `${BRANCH_REF_PREFIX}${repository.defaultBranch}`
+          : name;
+      return guarding.flatMap((ruleset) => {
+        const excluded = (ruleset?.excludedRefs ?? []).map(toBranchRef);
+        return (ruleset?.includedRefs ?? [])
+          .map(toBranchRef)
+          .filter(
+            (name) =>
+              name.startsWith(BRANCH_REF_PREFIX) && !excluded.includes(name)
+          )
+          .map((name) => name.slice(BRANCH_REF_PREFIX.length));
+      });
     },
 
     /** Who can bypass the ruleset, or `null` when it's gone. */

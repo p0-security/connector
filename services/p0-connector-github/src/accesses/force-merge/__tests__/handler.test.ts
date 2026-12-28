@@ -422,6 +422,18 @@ describe("setPoliciesForUser: a grant on rulesets", () => {
     );
   });
 
+  it("fails when the ruleset was deleted after the request", async () => {
+    keepRulesets({});
+
+    const data = await connectorError(() => setLists(true, [RULESET]));
+
+    expect(data.payload.reason).toBe("ruleset_gone");
+    expect(data.message).toBe(
+      "A ruleset on api's main branch was deleted after octocat requested access, so P0 can't let them bypass it. Request access again."
+    );
+    expect(github.setRulesetBypass).not.toHaveBeenCalled();
+  });
+
   it("stops at the first ruleset GitHub refuses to change", async () => {
     keepRulesets({ [RULESET]: [], [OTHER_RULESET]: [] });
     github.setRulesetBypass.mockRejectedValue(
@@ -484,6 +496,19 @@ describe("setPoliciesForUser: a revoke on rulesets", () => {
     expect(github.setRulesetBypass).not.toHaveBeenCalled();
   });
 
+  it("gives up after three writes GitHub didn't keep", async () => {
+    github.fetchRulesetBypass.mockResolvedValue({
+      name: "releases",
+      actors: [USER_ACTOR],
+    });
+
+    const data = await connectorError(() => setLists(false, [RULESET]));
+
+    expect(github.setRulesetBypass).toHaveBeenCalledTimes(3);
+    expect(data.payload.reason).toBe("change_not_kept");
+    expect(data.message).toContain("octocat may still be able to bypass it");
+  });
+
   it("takes the user off the other lists before failing on one", async () => {
     const kept = keepRulesets({ [RULESET]: [USER_ACTOR] });
     github.fetchBypassAllowances.mockRejectedValue(
@@ -526,6 +551,18 @@ describe("list: bypass-list", () => {
       { key: "rule", value: "true" },
       { key: RULESET, value: "false" },
       { key: OTHER_RULESET, value: "true" },
+    ]);
+  });
+
+  it("reads an account GitHub doesn't show as on no ruleset's list", async () => {
+    github.fetchAccount.mockResolvedValue(null);
+    readsInTurn(OTHERS);
+    github.fetchBranchRulesets.mockResolvedValue([newRuleset(RULESET)]);
+    keepRulesets({ [RULESET]: [USER_ACTOR] });
+
+    await expect(listBypassLists()).resolves.toEqual([
+      { key: "rule", value: "false" },
+      { key: RULESET, value: "false" },
     ]);
   });
 
@@ -665,6 +702,31 @@ describe("list: guarded-branch", () => {
     ["nothing yet", ""],
   ])("doesn't list %s", async (_case, typed) => {
     await expect(listBranches(typed)).resolves.toEqual(["main", "develop"]);
+  });
+
+  it("doesn't list a typed branch whose reviews the organization's ruleset requires", async () => {
+    github.fetchBranchRulesets.mockResolvedValue([
+      newRuleset(RULESET),
+      newRuleset(OTHER_RULESET, { isRepositoryOwned: false }),
+    ]);
+
+    await expect(listBranches("release/2026.10")).resolves.toEqual([
+      "main",
+      "develop",
+    ]);
+  });
+
+  it.each([
+    ["a wildcard rule also guards", new WildcardRuleError(BRANCH)],
+    ["requires no reviews", new ReviewsNotRequiredError(BRANCH)],
+  ])("doesn't list a typed branch that %s", async (_case, error) => {
+    github.fetchBranchRulesets.mockResolvedValue([]);
+    github.fetchBypassAllowances.mockRejectedValue(error);
+
+    await expect(listBranches("release/2026.10")).resolves.toEqual([
+      "main",
+      "develop",
+    ]);
   });
 
   it("fails when GitHub can't be asked about the typed branch", async () => {

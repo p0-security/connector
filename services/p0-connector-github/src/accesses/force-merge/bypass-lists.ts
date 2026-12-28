@@ -1,5 +1,5 @@
 import type { BypassActor, BypassAllowances } from "../../github/api.ts";
-import type { GitHubClient } from "../../github/client.ts";
+import type { BranchRef, GitHubClient } from "../../github/client.ts";
 import {
   BranchNotProtectedError,
   OrgRulesetError,
@@ -11,8 +11,6 @@ import {
   RULE_LIST,
   branch as branchName,
 } from "./definition.ts";
-
-type Branch = { repo: string; branch: string };
 
 /** One of the bypass lists that guard a branch, and whether the user is on it. */
 type BypassList = { id: BypassListId; allowed: boolean };
@@ -41,7 +39,7 @@ export const isActorFor =
  */
 const fetchGuards = async (
   github: GitHubClient,
-  { repo, branch }: Branch
+  { repo, branch }: BranchRef
 ): Promise<{
   allowances: BypassAllowances | undefined;
   rulesetIds: string[];
@@ -73,7 +71,7 @@ const fetchGuards = async (
 /** The bypass lists that guard merging into the branch, and whether `login` is on each. */
 export const fetchBypassLists = async (
   github: GitHubClient,
-  target: Branch & { login: string }
+  target: BranchRef & { login: string }
 ): Promise<BypassList[]> => {
   const { repo, branch, login } = target;
   const { allowances, rulesetIds } = await fetchGuards(github, {
@@ -102,7 +100,7 @@ export const fetchBypassLists = async (
 /** Whether P0 can give force-merge access to the branch. */
 const verifyGrantable = async (
   github: GitHubClient,
-  target: Branch
+  target: BranchRef
 ): Promise<boolean> => {
   try {
     await fetchGuards(github, target);

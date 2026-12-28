@@ -1,9 +1,10 @@
 # p0-connector-github
 
 GitHub connector: grants an org member a direct collaborator role on one
-repository, membership of one team, or a place on one branch's list of who can
-merge without its required reviews, just in time, and restores what they had
-before when the grant ends.
+repository, membership of one team, or a place on the lists of who can bypass
+what guards merging into one branch, just in time, and restores what they had
+before when the grant ends. A ruleset's list covers all of its rules, status
+checks included, on every branch it matches.
 
 Ships as both an AWS Lambda container image and a GCP Cloud Run container
 image, built from the same workspace with two different Dockerfiles. Each
@@ -182,7 +183,8 @@ P0 reads the branch's lists with the `bypass-list` lookup when it stages a
 request, and keeps the ones the user isn't on. It sends the same ones with
 `onLists: true` on the grant and `false` on the revoke, so a place the user
 already had is never touched. A revoke goes by the ids alone, so it takes the
-user off a ruleset that no longer covers the branch or isn't enforced any more.
+user off a ruleset that no longer covers the branch or isn't enforced any more,
+whatever bypass mode their entry has by then.
 
 `{ repo, branch, allowed }` is the policy from before rulesets, for the `rule`
 list alone. A grant sends `true`, and a revoke what the `bypass-allowance`
@@ -222,7 +224,8 @@ For a ruleset's list:
 - **Every one that can hold up a merge.** A pull request has to pass every
   ruleset on its branch, so a grant covers each one, whether or not it
   requires reviews. A ruleset with nothing but `creation`, `deletion` and
-  `non_fast_forward` rules is left out, since those never hold up a merge.
+  `non_fast_forward` rules is left out, since those never hold up a merge, and
+  so is a push ruleset, which GitHub lists for every branch.
 - **Pull requests only.** The user is an entry of their own, by their GitHub
   user id, with `bypass_mode: pull_request`. A push straight to the branch
   still has to follow the ruleset.
@@ -230,9 +233,15 @@ For a ruleset's list:
   `PUT /repos/{owner}/{repo}/rulesets/{ruleset_id}` and `bypass_actors` alone.
   GitHub leaves the list out for a token that can't change the ruleset. That
   fails, since taking it for an empty list would drop everyone on it.
+- **A grant fails when the ruleset is gone**, with `ruleset_gone`: another one
+  may have replaced it since the request was staged.
 
 For both, only an active org member can be put on a list, like the other
 accesses. A change to a list never invites anyone.
+
+GitHub has no conditional write for either list. A change that someone else
+makes between the connector's read and its write is lost, so an entry an admin
+removes at that moment comes back. Only P0's own entry is checked afterwards.
 
 A revoke works for anyone. It succeeds without a change when the ruleset is
 gone, or the branch has no rule of its own or no required reviews any more,

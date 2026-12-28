@@ -1277,6 +1277,21 @@ describe("fetchBranchRulesets", () => {
     ).resolves.toEqual([]);
   });
 
+  // GitHub lists a push ruleset's rules for every branch.
+  it("leaves out a push ruleset", async () => {
+    api.listBranchRules.mockResolvedValue([
+      newRule("file_extension_restriction", 1),
+      newRule("file_path_restriction", 1),
+      newRule("max_file_path_length", 1),
+      newRule("max_file_size", 1),
+      newRule("pull_request", 2),
+    ]);
+
+    await expect(
+      newClient().fetchBranchRulesets({ repo: "api", branch: "main" })
+    ).resolves.toMatchObject([{ rulesetId: "2" }]);
+  });
+
   it("walks every page of rules", async () => {
     api.listBranchRules
       .mockResolvedValueOnce(
@@ -1293,10 +1308,12 @@ describe("fetchBranchRulesets", () => {
 describe("listRulesetBranches", () => {
   const newRuleset = (
     includedRefs: string[],
-    ruleTypes = ["pull_request"]
+    ruleTypes = ["pull_request"],
+    excludedRefs: string[] = []
   ): apiModule.Ruleset => ({
     name: "ruleset",
     includedRefs,
+    excludedRefs,
     ruleTypes,
     bypassActors: undefined,
   });
@@ -1346,6 +1363,27 @@ describe("listRulesetBranches", () => {
     }
   );
 
+  it.each([
+    ["~ALL", "~DEFAULT_BRANCH"],
+    ["~ALL", "refs/heads/trunk"],
+    ["refs/heads/trunk", "~DEFAULT_BRANCH"],
+  ])(
+    "leaves out the default branch for a ruleset with %s but not %s",
+    async (included, excluded) => {
+      rulesets(
+        newRuleset(
+          [included, "refs/heads/develop"],
+          ["pull_request"],
+          [excluded]
+        )
+      );
+
+      await expect(
+        newClient().listRulesetBranches({ repo: "api" })
+      ).resolves.toEqual(["develop"]);
+    }
+  );
+
   it("leaves out rulesets that can't hold up a merge, aren't enforced, or are gone", async () => {
     rulesets(
       newRuleset(["refs/heads/kept"]),
@@ -1374,6 +1412,7 @@ describe("fetchRulesetBypass", () => {
     api.fetchRuleset.mockResolvedValue({
       name: "releases",
       includedRefs: [],
+      excludedRefs: [],
       ruleTypes: [],
       bypassActors: actors,
     });
@@ -1400,6 +1439,7 @@ describe("fetchRulesetBypass", () => {
     api.fetchRuleset.mockResolvedValue({
       name: "releases",
       includedRefs: [],
+      excludedRefs: [],
       ruleTypes: [],
       bypassActors: undefined,
     });

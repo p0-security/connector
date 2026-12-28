@@ -730,6 +730,13 @@ describe("listBranchRules", () => {
       },
       true,
     ],
+    [
+      {
+        required_approving_review_count: 0,
+        required_reviewers: [{ minimum_approvals: 0 }],
+      },
+      false,
+    ],
     [undefined, false],
   ])(
     "reads whether a pull request rule with %j requires reviews",
@@ -770,7 +777,10 @@ describe("fetchRuleset", () => {
     id: 10000001,
     name: "releases",
     conditions: {
-      ref_name: { include: ["refs/heads/release/*"], exclude: [] },
+      ref_name: {
+        include: ["refs/heads/release/*"],
+        exclude: ["refs/heads/release/old"],
+      },
     },
     rules: [{ type: "deletion" }, { type: "pull_request", parameters: {} }],
   };
@@ -787,6 +797,7 @@ describe("fetchRuleset", () => {
     ).resolves.toEqual({
       name: "releases",
       includedRefs: ["refs/heads/release/*"],
+      excludedRefs: ["refs/heads/release/old"],
       ruleTypes: ["deletion", "pull_request"],
       bypassActors: actors,
     });

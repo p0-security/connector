@@ -102,6 +102,13 @@ const rulesetChangeNotKept = (
     },
   });
 
+const rulesetGone = ({ org, repo, branch, login }: Target) =>
+  new ConnectorError({
+    type: "validation_error",
+    message: `A ruleset on ${repo}'s ${branch} branch was deleted after ${login} requested access, so P0 can't let them bypass it. Request access again.`,
+    payload: { reason: "ruleset_gone", org, repo, branch, login },
+  });
+
 /**
  * Whether a revoke that found no bypass list to read has nothing left to
  * remove: the grant only ever adds to the list of a rule named exactly for
@@ -204,7 +211,7 @@ const setAllowance = async (
  * The user is an entry of their own, by their GitHub user id, and can bypass
  * the ruleset on pull requests only: a push straight to the branch still has
  * to follow it. A ruleset that's gone took its list with it, so there's
- * nothing to change.
+ * nothing to remove, and nothing to grant: another one may have replaced it.
  */
 const setRulesetBypass = async (
   github: GitHubClient,
@@ -218,6 +225,7 @@ const setRulesetBypass = async (
   for (let changes = 0; ; changes++) {
     const bypass = await github.fetchRulesetBypass({ repo, rulesetId });
     if (bypass === null) {
+      if (allowed) throw rulesetGone(target);
       log.info({ rulesetId }, "the ruleset is gone, and its bypass list too");
       return;
     }

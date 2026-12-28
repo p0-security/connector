@@ -796,7 +796,9 @@ export const listBranchRules = async (
           .object({
             required_approving_review_count: z.number().optional(),
             require_code_owner_review: z.boolean().optional(),
-            required_reviewers: z.array(z.unknown()).optional(),
+            required_reviewers: z
+              .array(z.object({ minimum_approvals: z.number().optional() }))
+              .optional(),
           })
           .nullish(),
       })
@@ -808,7 +810,10 @@ export const listBranchRules = async (
       type === "pull_request" &&
       ((parameters?.required_approving_review_count ?? 0) > 0 ||
         (parameters?.require_code_owner_review ?? false) ||
-        (parameters?.required_reviewers ?? []).length > 0),
+        // None of their approvals is needed when the minimum is 0.
+        (parameters?.required_reviewers ?? []).some(
+          ({ minimum_approvals }) => minimum_approvals !== 0
+        )),
     rulesetId: ruleset_id,
     rulesetSourceType: ruleset_source_type,
   }));
@@ -862,6 +867,8 @@ export type Ruleset = {
    * form, `~DEFAULT_BRANCH` or `~ALL`.
    */
   includedRefs: string[];
+  /** The refs it leaves out of those, in the same forms. */
+  excludedRefs: string[];
   ruleTypes: string[];
   /** `undefined` when GitHub doesn't show the list to the token. */
   bypassActors: BypassActor[] | undefined;
@@ -888,7 +895,10 @@ export const fetchRuleset = async (
         conditions: z
           .object({
             ref_name: z
-              .object({ include: z.array(z.string()).optional() })
+              .object({
+                include: z.array(z.string()).optional(),
+                exclude: z.array(z.string()).optional(),
+              })
               .optional(),
           })
           .nullish(),
@@ -899,6 +909,7 @@ export const fetchRuleset = async (
     return {
       name: data.name,
       includedRefs: data.conditions?.ref_name?.include ?? [],
+      excludedRefs: data.conditions?.ref_name?.exclude ?? [],
       ruleTypes: (data.rules ?? []).map(({ type }) => type),
       bypassActors: data.bypass_actors,
     };
