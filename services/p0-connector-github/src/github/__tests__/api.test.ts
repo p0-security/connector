@@ -724,6 +724,10 @@ describe("listBranchRules", () => {
       true,
     ],
     [
+      { required_approving_review_count: 0, require_last_push_approval: true },
+      true,
+    ],
+    [
       {
         required_approving_review_count: 0,
         required_reviewers: [{ minimum_approvals: 1 }],

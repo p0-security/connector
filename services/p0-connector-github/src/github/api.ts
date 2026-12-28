@@ -796,6 +796,7 @@ export const listBranchRules = async (
           .object({
             required_approving_review_count: z.number().optional(),
             require_code_owner_review: z.boolean().optional(),
+            require_last_push_approval: z.boolean().optional(),
             required_reviewers: z
               .array(z.object({ minimum_approvals: z.number().optional() }))
               .optional(),
@@ -810,6 +811,8 @@ export const listBranchRules = async (
       type === "pull_request" &&
       ((parameters?.required_approving_review_count ?? 0) > 0 ||
         (parameters?.require_code_owner_review ?? false) ||
+        // On a classic rule, GitHub enforces this whatever the approval count.
+        (parameters?.require_last_push_approval ?? false) ||
         // None of their approvals is needed when the minimum is 0.
         (parameters?.required_reviewers ?? []).some(
           ({ minimum_approvals }) => minimum_approvals !== 0
