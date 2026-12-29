@@ -48,18 +48,18 @@ export const retryWhileReplicating = async <T>(
 };
 
 /**
- * Runs a read that answers `undefined` until a change made moments ago has
+ * Runs a call that answers `undefined` until a change made moments ago has
  * replicated, retrying while it does. Answers `undefined` if the change never
  * shows.
  */
 export const untilReplicated = async <T>(
-  read: () => Promise<T | undefined>,
+  call: () => Promise<T | undefined>,
   waitFor: Wait
 ): Promise<T | undefined> => {
   for (const delay of REPLICATION_DELAYS_MS) {
-    const found = await read();
+    const found = await call();
     if (found !== undefined) return found;
     await waitFor(delay);
   }
-  return await read();
+  return await call();
 };
