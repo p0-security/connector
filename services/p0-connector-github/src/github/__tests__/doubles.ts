@@ -105,4 +105,19 @@ export const newGitHub = () => ({
   listProtectionPatterns: vi
     .fn<GitHubClient["listProtectionPatterns"]>()
     .mockResolvedValue([]),
+  fetchBranchRulesets: vi
+    .fn<GitHubClient["fetchBranchRulesets"]>()
+    .mockResolvedValue([]),
+  listRulesetBranches: vi
+    .fn<GitHubClient["listRulesetBranches"]>()
+    .mockResolvedValue([]),
+  fetchRulesetReach: vi
+    .fn<GitHubClient["fetchRulesetReach"]>()
+    .mockResolvedValue(null),
+  fetchRulesetBypass: vi
+    .fn<GitHubClient["fetchRulesetBypass"]>()
+    .mockResolvedValue(null),
+  setRulesetBypass: vi
+    .fn<GitHubClient["setRulesetBypass"]>()
+    .mockResolvedValue(),
 });

@@ -92,6 +92,8 @@ const CREDENTIALS = {
   },
 };
 
+const RULESET_ID = "10000001";
+
 const CONTEXT = { ...CREDENTIALS, requestId: "req-1", githubUserId: "583231" };
 
 type Credential = "App JWT" | "installation token";
@@ -150,6 +152,16 @@ const setBypass = (allowed: boolean) =>
     userId: LOGIN,
     userBody: LOGIN,
     policies: [{ repo: "api", branch: "main", allowed }],
+    context: CONTEXT,
+  });
+
+const setBypassLists = (onLists: boolean) =>
+  mutation("accesses.force-merge.setPoliciesForUser", {
+    userId: LOGIN,
+    userBody: LOGIN,
+    policies: [
+      { repo: "api", branch: "main", lists: ["rule", RULESET_ID], onLists },
+    ],
     context: CONTEXT,
   });
 
@@ -225,8 +237,27 @@ const OPERATIONS: [string, Operation][] = [
     "list protected branches",
     listForForceMerge({ type: "protected-branch", repo: "api" }),
   ],
+  [
+    "read a branch's bypass lists",
+    listForForceMerge({
+      type: "bypass-list",
+      repo: "api",
+      branch: "main",
+      login: LOGIN,
+    }),
+  ],
+  [
+    "list guarded branches",
+    listForForceMerge({ type: "guarded-branch", repo: "api", typed: "main" }),
+  ],
+  [
+    "list what a branch's rulesets cover",
+    listForForceMerge({ type: "ruleset-branch", repo: "api", branch: "main" }),
+  ],
   ["grant force-merge", setBypass(true)],
   ["revoke force-merge", setBypass(false)],
+  ["grant force-merge on every list", setBypassLists(true)],
+  ["revoke force-merge on every list", setBypassLists(false)],
 ];
 
 type GitHubCall = {
@@ -326,6 +357,11 @@ const BRANCH_PROTECTION_RULES = {
 // GitHub keeps what's sent.
 let bypassUsers: string[] = [];
 
+const RULESET_PATH = `/repos/acme/api/rulesets/${RULESET_ID}`;
+
+// Who is on the ruleset's bypass list, kept the same way.
+let rulesetActors: unknown[] = [];
+
 /** GitHub's answers when everything is set up right. */
 const answerAsGitHub = ({ method, path, body }: GitHubCall): Reply => {
   const [route] = path.split("?");
@@ -378,6 +414,27 @@ const answerAsGitHub = ({ method, path, body }: GitHubCall): Reply => {
       });
     case `PATCH ${BRANCH_PROTECTION_PATH}/required_pull_request_reviews`:
       bypassUsers = body.bypass_pull_request_allowances.users;
+      return ok({});
+    case "GET /repos/acme/api/rules/branches/main":
+      return ok([
+        {
+          type: "pull_request",
+          ruleset_id: Number(RULESET_ID),
+          ruleset_source_type: "Repository",
+          parameters: { required_approving_review_count: 1 },
+        },
+      ]);
+    case "GET /repos/acme/api/rulesets":
+      return ok([{ id: Number(RULESET_ID), enforcement: "active" }]);
+    case `GET ${RULESET_PATH}`:
+      return ok({
+        name: "releases",
+        conditions: { ref_name: { include: ["refs/heads/main"] } },
+        rules: [{ type: "pull_request" }],
+        bypass_actors: rulesetActors,
+      });
+    case `PUT ${RULESET_PATH}`:
+      rulesetActors = body.bypass_actors;
       return ok({});
     case "POST /graphql": {
       const graphql = String(body?.query);
@@ -647,6 +704,7 @@ const sweep = async (
 beforeEach(() => {
   vi.clearAllMocks();
   bypassUsers = [];
+  rulesetActors = [];
 });
 
 describe("a working install", () => {

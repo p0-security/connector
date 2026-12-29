@@ -11,6 +11,7 @@ import {
   MissingPermissionsError,
   RepositoryNotVisibleError,
   ReviewsNotRequiredError,
+  RulesetChangeRefusedError,
   TeamChangeRefusedError,
   TeamNotFoundError,
   WildcardRuleError,
@@ -37,6 +38,10 @@ const api = vi.hoisted(() => ({
   deleteTeamMembership: vi.fn(),
   fetchBypassAllowances: vi.fn(),
   patchBypassAllowances: vi.fn(),
+  listBranchRules: vi.fn(),
+  listRulesets: vi.fn(),
+  fetchRuleset: vi.fn(),
+  putRulesetBypassActors: vi.fn(),
 }));
 
 const newAppJwt = vi.hoisted(() => vi.fn(() => "signed-jwt"));
@@ -1107,21 +1112,30 @@ describe("fetchBypassAllowances", () => {
     ).rejects.toBeInstanceOf(WildcardRuleError);
   });
 
-  it("refuses a branch GitHub answers 404 for as not protected", async () => {
-    api.fetchBypassAllowances.mockRejectedValue(
-      new GitHubError({
-        method: "GET",
-        path: "/repos/acme/api/branches/release%2F2026.10/protection",
-        status: 404,
-        githubMessages: ["Branch not protected"],
-      })
-    );
+  it.each([
+    ["Branch not protected", false],
+    ["Branch not found", true],
+  ])(
+    "refuses a branch GitHub answers 404 for as not protected (%s)",
+    async (message, branchMissing) => {
+      api.fetchBypassAllowances.mockRejectedValue(
+        new GitHubError({
+          method: "GET",
+          path: "/repos/acme/api/branches/release%2F2026.10/protection",
+          status: 404,
+          githubMessages: [message],
+        })
+      );
 
-    await expect(
-      newClient().fetchBypassAllowances(BRANCH)
-    ).rejects.toBeInstanceOf(BranchNotProtectedError);
-    expect(api.githubGraphql).not.toHaveBeenCalled();
-  });
+      const error = await newClient()
+        .fetchBypassAllowances(BRANCH)
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(BranchNotProtectedError);
+      expect(error).toMatchObject({ branchMissing });
+      expect(api.githubGraphql).not.toHaveBeenCalled();
+    }
+  );
 
   it("refuses a branch whose protection doesn't require reviews", async () => {
     api.fetchBypassAllowances.mockResolvedValue(undefined);
@@ -1199,5 +1213,358 @@ describe("setBypassAllowances", () => {
     await expect(
       newClient().setBypassAllowances({ ...BRANCH, allowances: ALLOWANCES })
     ).rejects.toBe(error);
+  });
+});
+
+const REPO_READ_SCOPE = {
+  repositories: ["api"],
+  permissions: { metadata: "read" },
+};
+
+describe("fetchBranchRulesets", () => {
+  const newRule = (
+    type: string,
+    rulesetId: number,
+    overrides: Partial<apiModule.BranchRule> = {}
+  ): apiModule.BranchRule => ({
+    type,
+    rulesetId,
+    requiresReviews: false,
+    rulesetSourceType: "Repository",
+    ...overrides,
+  });
+
+  it("returns each ruleset once, with metadata: read on one repo", async () => {
+    api.listBranchRules.mockResolvedValue([
+      newRule("deletion", 1),
+      newRule("pull_request", 1, { requiresReviews: true }),
+      newRule("required_status_checks", 1),
+      newRule("required_linear_history", 2, {
+        rulesetSourceType: "Organization",
+      }),
+    ]);
+
+    await expect(
+      newClient().fetchBranchRulesets({ repo: "api", branch: "main" })
+    ).resolves.toEqual([
+      { rulesetId: "1", isRepositoryOwned: true, requiresReviews: true },
+      { rulesetId: "2", isRepositoryOwned: false, requiresReviews: false },
+    ]);
+    expect(api.createInstallationToken).toHaveBeenCalledWith(
+      "signed-jwt",
+      42,
+      REPO_READ_SCOPE
+    );
+    expect(api.listBranchRules).toHaveBeenCalledWith(
+      "ghs_scoped",
+      "acme",
+      "api",
+      "main",
+      1,
+      100
+    );
+  });
+
+  it("leaves out a ruleset whose rules can't hold up a merge", async () => {
+    api.listBranchRules.mockResolvedValue([
+      newRule("creation", 1),
+      newRule("deletion", 1),
+      newRule("non_fast_forward", 1),
+    ]);
+
+    await expect(
+      newClient().fetchBranchRulesets({ repo: "api", branch: "main" })
+    ).resolves.toEqual([]);
+  });
+
+  // GitHub lists a push ruleset's rules for every branch.
+  it("leaves out a push ruleset", async () => {
+    api.listBranchRules.mockResolvedValue([
+      newRule("file_extension_restriction", 1),
+      newRule("file_path_restriction", 1),
+      newRule("max_file_path_length", 1),
+      newRule("max_file_size", 1),
+      newRule("pull_request", 2),
+    ]);
+
+    await expect(
+      newClient().fetchBranchRulesets({ repo: "api", branch: "main" })
+    ).resolves.toMatchObject([{ rulesetId: "2" }]);
+  });
+
+  it("walks every page of rules", async () => {
+    api.listBranchRules
+      .mockResolvedValueOnce(
+        Array.from({ length: 100 }, () => newRule("deletion", 1))
+      )
+      .mockResolvedValueOnce([newRule("pull_request", 2)]);
+
+    await expect(
+      newClient().fetchBranchRulesets({ repo: "api", branch: "main" })
+    ).resolves.toMatchObject([{ rulesetId: "2" }]);
+  });
+});
+
+describe("listRulesetBranches", () => {
+  const newRuleset = (
+    includedRefs: string[],
+    ruleTypes = ["pull_request"],
+    excludedRefs: string[] = []
+  ): apiModule.Ruleset => ({
+    name: "ruleset",
+    includedRefs,
+    excludedRefs,
+    ruleTypes,
+    bypassActors: undefined,
+  });
+
+  const rulesets = (...listed: (apiModule.Ruleset | undefined)[]) => {
+    api.listRulesets.mockResolvedValue(
+      listed.map((_, id) => ({ id, active: true }))
+    );
+    api.fetchRuleset.mockImplementation(
+      async (_token, _org, _repo, id: string) => listed[Number(id)]
+    );
+  };
+
+  beforeEach(() => {
+    api.fetchRepository.mockResolvedValue({
+      id: 1296269,
+      name: "api",
+      defaultBranch: "trunk",
+    });
+  });
+
+  it("lists the branches and patterns the rulesets name", async () => {
+    rulesets(
+      newRuleset(["refs/heads/develop", "refs/heads/release/*"]),
+      newRuleset(["refs/heads/hotfix"])
+    );
+
+    await expect(
+      newClient().listRulesetBranches({ repo: "api" })
+    ).resolves.toEqual(["develop", "release/*", "hotfix"]);
+    expect(api.createInstallationToken).toHaveBeenCalledWith(
+      "signed-jwt",
+      42,
+      REPO_READ_SCOPE
+    );
+    expect(api.fetchRepository).not.toHaveBeenCalled();
+  });
+
+  it.each(["~DEFAULT_BRANCH", "~ALL"])(
+    "names the default branch for a ruleset that covers %s",
+    async (ref) => {
+      rulesets(newRuleset([ref]));
+
+      await expect(
+        newClient().listRulesetBranches({ repo: "api" })
+      ).resolves.toEqual(["trunk"]);
+    }
+  );
+
+  it.each([
+    ["~ALL", "~DEFAULT_BRANCH"],
+    ["~ALL", "refs/heads/trunk"],
+    ["refs/heads/trunk", "~DEFAULT_BRANCH"],
+  ])(
+    "leaves out the default branch for a ruleset with %s but not %s",
+    async (included, excluded) => {
+      rulesets(
+        newRuleset(
+          [included, "refs/heads/develop"],
+          ["pull_request"],
+          [excluded]
+        )
+      );
+
+      await expect(
+        newClient().listRulesetBranches({ repo: "api" })
+      ).resolves.toEqual(["develop"]);
+    }
+  );
+
+  it("leaves out rulesets that can't hold up a merge, aren't enforced, or are gone", async () => {
+    rulesets(
+      newRuleset(["refs/heads/kept"]),
+      newRuleset(["~ALL"], ["deletion", "non_fast_forward"]),
+      undefined,
+      newRuleset(["refs/heads/trial"])
+    );
+    api.listRulesets.mockResolvedValue([
+      { id: 0, active: true },
+      { id: 1, active: true },
+      { id: 2, active: true },
+      { id: 3, active: false },
+    ]);
+
+    await expect(
+      newClient().listRulesetBranches({ repo: "api" })
+    ).resolves.toEqual(["kept"]);
+  });
+});
+
+describe("fetchRulesetReach", () => {
+  const RULESET = { repo: "api", rulesetId: "10000001" };
+
+  const covers = (includedRefs: string[], excludedRefs: string[] = []) =>
+    api.fetchRuleset.mockResolvedValue({
+      name: "releases",
+      includedRefs,
+      excludedRefs,
+      ruleTypes: ["pull_request"],
+      bypassActors: undefined,
+    });
+
+  beforeEach(() => {
+    api.fetchRepository.mockResolvedValue({
+      id: 1296269,
+      name: "api",
+      defaultBranch: "trunk",
+    });
+  });
+
+  it.each([
+    {
+      includes: ["refs/heads/develop", "refs/heads/release/*"],
+      excludes: [],
+      branches: ["develop", "release/*"],
+    },
+    { includes: ["~DEFAULT_BRANCH"], excludes: [], branches: ["trunk"] },
+    // The default branch is named too, so a P0 rule for it can match.
+    { includes: ["~ALL"], excludes: [], branches: ["trunk", "*"] },
+    { includes: ["~ALL"], excludes: ["~DEFAULT_BRANCH"], branches: ["*"] },
+    {
+      includes: ["refs/heads/release/*"],
+      excludes: ["refs/heads/release/1.*"],
+      branches: ["release/*"],
+    },
+  ])(
+    "names $branches for a ruleset with $includes but not $excludes",
+    async ({ includes, excludes, branches }) => {
+      covers(includes, excludes);
+
+      await expect(newClient().fetchRulesetReach(RULESET)).resolves.toEqual({
+        name: "releases",
+        branches,
+      });
+      expect(api.createInstallationToken).toHaveBeenCalledWith(
+        "signed-jwt",
+        42,
+        REPO_READ_SCOPE
+      );
+    }
+  );
+
+  it("returns null when the ruleset is gone", async () => {
+    api.fetchRuleset.mockResolvedValue(undefined);
+
+    await expect(newClient().fetchRulesetReach(RULESET)).resolves.toBeNull();
+  });
+});
+
+describe("fetchRulesetBypass", () => {
+  const RULESET = { repo: "api", rulesetId: "10000001" };
+
+  it("reads the bypass list with administration: write, which GitHub shows it to", async () => {
+    const actors = [{ actor_id: 7, actor_type: "User", bypass_mode: "always" }];
+    api.fetchRuleset.mockResolvedValue({
+      name: "releases",
+      includedRefs: [],
+      excludedRefs: [],
+      ruleTypes: [],
+      bypassActors: actors,
+    });
+
+    await expect(newClient().fetchRulesetBypass(RULESET)).resolves.toEqual({
+      name: "releases",
+      actors,
+    });
+    expect(api.createInstallationToken).toHaveBeenCalledWith(
+      "signed-jwt",
+      42,
+      REPO_WRITE_SCOPE
+    );
+  });
+
+  it("returns null when the ruleset is gone", async () => {
+    api.fetchRuleset.mockResolvedValue(undefined);
+
+    await expect(newClient().fetchRulesetBypass(RULESET)).resolves.toBeNull();
+  });
+
+  // An empty list in its place would drop everyone on it at the next write.
+  it("fails when GitHub leaves the bypass list out", async () => {
+    api.fetchRuleset.mockResolvedValue({
+      name: "releases",
+      includedRefs: [],
+      excludedRefs: [],
+      ruleTypes: [],
+      bypassActors: undefined,
+    });
+
+    await expect(newClient().fetchRulesetBypass(RULESET)).rejects.toMatchObject(
+      {
+        status: 403,
+        githubMessages: ["GitHub didn't return who can bypass releases"],
+      }
+    );
+  });
+});
+
+describe("setRulesetBypass", () => {
+  const CHANGE = {
+    repo: "api",
+    rulesetId: "10000001",
+    name: "releases",
+    actors: [{ actor_id: 7, actor_type: "User", bypass_mode: "pull_request" }],
+  };
+
+  const refusal = (status: number) =>
+    new GitHubError({
+      method: "PUT",
+      path: "/repos/acme/api/rulesets/10000001",
+      status,
+      githubMessages: ["Validation Failed"],
+    });
+
+  it("writes the whole list on one repo with administration: write", async () => {
+    api.putRulesetBypassActors.mockResolvedValue(undefined);
+
+    await newClient().setRulesetBypass(CHANGE);
+
+    expect(api.createInstallationToken).toHaveBeenCalledWith(
+      "signed-jwt",
+      42,
+      REPO_WRITE_SCOPE
+    );
+    expect(api.putRulesetBypassActors).toHaveBeenCalledWith(
+      "ghs_scoped",
+      "acme",
+      "api",
+      "10000001",
+      CHANGE.actors
+    );
+  });
+
+  it("reports a 422 as the change refused, keeping GitHub's words", async () => {
+    api.putRulesetBypassActors.mockRejectedValue(refusal(422));
+
+    const error = await newClient()
+      .setRulesetBypass(CHANGE)
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(RulesetChangeRefusedError);
+    expect(error).toMatchObject({
+      target: { repo: "api", rulesetName: "releases" },
+      githubMessages: ["Validation Failed"],
+    });
+  });
+
+  it("leaves any other failure as it is", async () => {
+    const error = refusal(404);
+    api.putRulesetBypassActors.mockRejectedValue(error);
+
+    await expect(newClient().setRulesetBypass(CHANGE)).rejects.toBe(error);
   });
 });

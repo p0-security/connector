@@ -45,9 +45,15 @@ export class TeamChangeRefusedError extends Error {
 /** A branch, by its repository and name. */
 type Branch = { repo: string; branch: string };
 
-/** GitHub has no protection for the branch: it answered 404, which it also does when there's no such branch. */
+/**
+ * GitHub has no protection rule for the branch: it answered 404, which it also
+ * does when there's no such branch. `branchMissing` tells the two apart.
+ */
 export class BranchNotProtectedError extends Error {
-  constructor(readonly target: Branch) {
+  constructor(
+    readonly target: Branch,
+    readonly branchMissing = false
+  ) {
     super(`${target.repo}'s ${target.branch} branch isn't protected`);
     this.name = "BranchNotProtectedError";
   }
@@ -74,6 +80,34 @@ export class WildcardRuleError extends Error {
       `${target.repo}'s ${target.branch} branch is protected by a wildcard rule only`
     );
     this.name = "WildcardRuleError";
+  }
+}
+
+/**
+ * A ruleset set above the repository, by its organization or enterprise,
+ * requires reviews on the branch. Changing its bypass list takes a permission
+ * on the organization that the app doesn't ask for.
+ */
+export class OrgRulesetError extends Error {
+  constructor(readonly target: Branch) {
+    super(
+      `${target.repo}'s ${target.branch} branch requires reviews through a ruleset set above the repository`
+    );
+    this.name = "OrgRulesetError";
+  }
+}
+
+/**
+ * GitHub refused a change to a ruleset's bypass list with a 422. GitHub's own
+ * messages are kept to show.
+ */
+export class RulesetChangeRefusedError extends Error {
+  constructor(
+    readonly target: { repo: string; rulesetName: string },
+    readonly githubMessages: string[]
+  ) {
+    super("GitHub refused to change the ruleset's bypass list");
+    this.name = "RulesetChangeRefusedError";
   }
 }
 
@@ -189,7 +223,7 @@ const teamChangeRefused = (
 const branchNotProtected = (org: string, { repo, branch }: Branch) =>
   new ConnectorError({
     type: "validation_error",
-    message: `${repo}'s ${branch} branch isn't protected, or doesn't exist. Force-merge access needs a branch protection rule for exactly ${branch} that requires pull request reviews.`,
+    message: `${repo}'s ${branch} branch isn't protected, or doesn't exist. Force-merge access needs a repository ruleset that covers ${branch}, or a branch protection rule for exactly ${branch} that requires pull request reviews.`,
     payload: { reason: "branch_not_protected", org, repo, branch },
   });
 
@@ -205,6 +239,33 @@ const wildcardRule = (org: string, { repo, branch }: Branch) =>
     type: "validation_error",
     message: `${repo}'s ${branch} branch is protected by a wildcard rule, which other branches can share, so P0 won't change who can bypass it. Ask a repo admin to add a branch protection rule for exactly ${branch}.`,
     payload: { reason: "wildcard_rule", org, repo, branch },
+  });
+
+const orgRuleset = (org: string, { repo, branch }: Branch) =>
+  new ConnectorError({
+    type: "validation_error",
+    message: `${repo}'s ${branch} branch requires reviews through a ruleset set above the repository, by its organization or enterprise. P0's GitHub App can't change who can bypass that one, so P0 can't give force-merge access to ${branch}. Ask an owner of ${org} to set the ruleset on ${repo} instead.`,
+    payload: { reason: "org_ruleset", org, repo, branch },
+  });
+
+// GitHub's words are quoted, since they're what an admin has to go on.
+const rulesetChangeRefused = (
+  { org, login }: GitHubTarget,
+  { repo, rulesetName }: { repo: string; rulesetName: string },
+  githubMessages: string[]
+) =>
+  new ConnectorError({
+    type: "validation_error",
+    message: `GitHub refused to change who can bypass ${repo}'s "${rulesetName}" ruleset (${githubMessages.join("; ")}). Check that ${
+      login ?? "the user"
+    } has write access to ${repo}, and check the ruleset in ${repo}'s settings.`,
+    payload: {
+      reason: "ruleset_change_refused",
+      org,
+      repo,
+      ruleset: rulesetName,
+      ...(login ? { login } : {}),
+    },
   });
 
 // GitHub's words are quoted, since they're what an admin has to go on.
@@ -386,6 +447,14 @@ export const toConnectorError = (
 
   if (error instanceof WildcardRuleError) {
     return wildcardRule(org, error.target);
+  }
+
+  if (error instanceof OrgRulesetError) {
+    return orgRuleset(org, error.target);
+  }
+
+  if (error instanceof RulesetChangeRefusedError) {
+    return rulesetChangeRefused(target, error.target, error.githubMessages);
   }
 
   if (error instanceof BypassChangeRefusedError) {

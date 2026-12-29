@@ -66,8 +66,44 @@ describe("policy", () => {
     ).toThrow();
   });
 
-  it("requires `allowed`", () => {
+  it("requires `allowed` or `lists`", () => {
     expect(() => spec.policy({ repo: "api", branch: "main" })).toThrow();
+  });
+
+  it.each([true, false])(
+    "is a repo, a branch, its bypass lists, and whether the user is on them (%s)",
+    (onLists) => {
+      const policy = {
+        repo: "api",
+        branch: "main",
+        lists: ["rule", "10000001"],
+        onLists,
+      };
+      expect(spec.policy(policy)).toEqual(policy);
+    }
+  );
+
+  it.each([[[]], [["rules"]], [["../1"]], [["012"]]])(
+    "refuses the lists %j",
+    (lists) => {
+      expect(() =>
+        spec.policy({ repo: "api", branch: "main", lists, onLists: true })
+      ).toThrow();
+    }
+  );
+
+  // A connector from before rulesets has only the `allowed` shape. It has to
+  // refuse this one, or a revoke would leave the user on a ruleset's list.
+  it("has no `allowed` beside `lists`", () => {
+    expect(
+      spec.policy({
+        repo: "api",
+        branch: "main",
+        lists: ["rule"],
+        onLists: false,
+        allowed: true,
+      })
+    ).not.toHaveProperty("allowed");
   });
 });
 
@@ -91,6 +127,41 @@ describe("listerQuery", () => {
     };
     expect(spec.listerQuery(query)).toEqual(query);
   });
+
+  it("reads the bypass lists that guard one branch", () => {
+    const query = {
+      type: "bypass-list",
+      context: CREDENTIALS,
+      repo: "api",
+      branch: "release/2026.10",
+      login: "octocat",
+    };
+    expect(spec.listerQuery(query)).toEqual(query);
+  });
+
+  it("lists what one branch's rulesets cover", () => {
+    const query = {
+      type: "ruleset-branch",
+      context: CREDENTIALS,
+      repo: "api",
+      branch: "release/2026.10",
+    };
+    expect(spec.listerQuery(query)).toEqual(query);
+  });
+
+  // It's what someone is typing, so it doesn't have to be a branch's name.
+  it.each([undefined, "", "release/", "a b"])(
+    "lists one repo's guarded branches, having typed %j",
+    (typed) => {
+      const query = {
+        type: "guarded-branch",
+        context: CREDENTIALS,
+        repo: "api",
+        typed,
+      };
+      expect(spec.listerQuery(query)).toEqual(query);
+    }
+  );
 
   it("answers the shared user lookups", () => {
     const query = { type: "account", context: CREDENTIALS, login: "octocat" };

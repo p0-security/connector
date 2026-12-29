@@ -5,11 +5,13 @@ import type { AppCredentials } from "../accesses/common/definition.ts";
 import { fetchGitHubPrivateKey } from "../secrets.ts";
 import {
   ACCESS_LEVELS,
+  type BypassActor,
   type BypassAllowances,
   GitHubError,
   type Installation,
   type Permissions,
   type Repository,
+  type Ruleset,
   type Team,
   type TeamRole,
   createInstallationToken,
@@ -25,14 +27,18 @@ import {
   fetchOrgTeamById,
   fetchOrgTeamBySlug,
   fetchRepository,
+  fetchRuleset,
   fetchTeamMembershipState,
   githubGraphql,
   isNotFound,
+  listBranchRules,
   listCustomRepositoryRoles,
   listInstallationRepositories,
   listOrgTeams,
+  listRulesets,
   patchBypassAllowances,
   putCollaborator,
+  putRulesetBypassActors,
   putTeamMembership,
 } from "./api.ts";
 import {
@@ -43,6 +49,7 @@ import {
   MissingPermissionsError,
   RepositoryNotVisibleError,
   ReviewsNotRequiredError,
+  RulesetChangeRefusedError,
   TeamChangeRefusedError,
   TeamNotFoundError,
   WildcardRuleError,
@@ -205,6 +212,59 @@ const TEAM_ROLE_OF = {
   MEMBER: "member",
 } as const satisfies Record<string, TeamRole>;
 
+// None of these can hold up the merge of a pull request. Any other rule can.
+const NON_MERGE_RULES = [
+  // Who may create, delete or force-push a branch.
+  "creation",
+  "deletion",
+  "non_fast_forward",
+  // A push ruleset's. GitHub lists them for every branch, but they're about
+  // what a push holds, and an entry on that ruleset's list can't be for pull
+  // requests only, as P0's is.
+  "file_extension_restriction",
+  "file_path_restriction",
+  "max_file_path_length",
+  "max_file_size",
+];
+
+const canBlockMerge = (ruleType: string) => !NON_MERGE_RULES.includes(ruleType);
+
+const BRANCH_REF_PREFIX = "refs/heads/";
+
+/** How a ruleset names every branch. */
+const EVERY_BRANCH_REF = "~ALL";
+
+/** How a ruleset covers the default branch without its name. */
+const DEFAULT_BRANCH_REFS = ["~DEFAULT_BRANCH", EVERY_BRANCH_REF];
+
+const namesDefaultBranch = ({ includedRefs, excludedRefs }: Ruleset) =>
+  [...includedRefs, ...excludedRefs].some((ref) =>
+    DEFAULT_BRANCH_REFS.includes(ref)
+  );
+
+/**
+ * The refs a ruleset covers, with the default branch's own name for
+ * {@link DEFAULT_BRANCH_REFS}, and without the refs it leaves out by name.
+ */
+const toCoveredRefs = (
+  { includedRefs, excludedRefs }: Ruleset,
+  defaultBranch: string | undefined
+): string[] => {
+  const toRef = (ref: string) =>
+    defaultBranch !== undefined && DEFAULT_BRANCH_REFS.includes(ref)
+      ? `${BRANCH_REF_PREFIX}${defaultBranch}`
+      : ref;
+  const excluded = excludedRefs.map(toRef);
+  return includedRefs.map(toRef).filter((ref) => !excluded.includes(ref));
+};
+
+const toBranchName = (ref: string) =>
+  ref.startsWith(BRANCH_REF_PREFIX) ? ref.slice(BRANCH_REF_PREFIX.length) : ref;
+
+/** What GitHub's 404 for a branch's protection says when there's no such branch. */
+const isBranchMissing = (error: GitHubError) =>
+  error.githubMessages.some((message) => /branch not found/i.test(message));
+
 /** GitHub refuses to mint a token for a repository the installation can't see. */
 const isRepositoryNotAccessible = (error: unknown): error is GitHubError =>
   error instanceof GitHubError &&
@@ -244,7 +304,26 @@ const findInConnection = async <T>(
 type TeamMember = { teamId: string; login: string };
 
 /** A branch of one of the org's repositories, by name. */
-type BranchRef = { repo: string; branch: string };
+export type BranchRef = { repo: string; branch: string };
+
+/** An active ruleset that can hold up a merge into a branch. */
+export type BranchRuleset = {
+  /** Its id, as a string. */
+  rulesetId: string;
+  /** Whether it's the repository's own, not one set above it. */
+  isRepositoryOwned: boolean;
+  requiresReviews: boolean;
+};
+
+/** A ruleset's bypass list, with the ruleset's name for messages. */
+export type RulesetBypass = { name: string; actors: BypassActor[] };
+
+/** A ruleset's name, and the branches it covers. */
+export type RulesetReach = {
+  name: string;
+  /** Branches and wildcard patterns, and `*` for every branch. */
+  branches: string[];
+};
 
 type GitHubAppIdentity = {
   appId: string;
@@ -281,8 +360,11 @@ type GitHubAppIdentity = {
  *   either.
  * - A branch protection read (a branch's bypass list, the repo's protection
  *   rules): one repository, `administration: read`.
+ * - A ruleset read (the rules on a branch, the branches the repo's rulesets
+ *   cover): one repository, `metadata: read`.
  * - A bypass list change: one repository, `administration: write`, like a
- *   role change.
+ *   role change. Reading a ruleset's bypass list takes the same, since GitHub
+ *   shows it only to a token that can change the ruleset.
  *
  * A team is addressed by its id, through GitHub's by-id routes, which also
  * take the org's id. That comes with the installation.
@@ -669,7 +751,10 @@ export const newGitHubClient = (identity: GitHubAppIdentity) => {
         branch
       ).catch((error: unknown) => {
         if (isNotFound(error)) {
-          throw new BranchNotProtectedError({ repo, branch });
+          throw new BranchNotProtectedError(
+            { repo, branch },
+            isBranchMissing(error)
+          );
         }
         throw error;
       });
@@ -706,6 +791,137 @@ export const newGitHubClient = (identity: GitHubAppIdentity) => {
     /** The pattern of every branch protection rule on `repo`, wildcard or not. */
     listProtectionPatterns: async (ref: { repo: string }): Promise<string[]> =>
       fetchProtectionPatterns(await repoAdminReadToken(ref.repo), ref.repo),
+
+    /**
+     * The active rulesets that can hold up a merge into the branch, each once,
+     * from the repository or above it. The branch doesn't have to exist.
+     */
+    fetchBranchRulesets: async (ref: BranchRef): Promise<BranchRuleset[]> => {
+      const { repo, branch } = ref;
+      const token = await repoReadToken(repo);
+      const rules = await listAllPages((page) =>
+        listBranchRules(token, org, repo, branch, page, PAGE_SIZE)
+      );
+      const rulesets = new Map<number, BranchRuleset>();
+      for (const rule of rules.filter(({ type }) => canBlockMerge(type))) {
+        const { rulesetId, rulesetSourceType, requiresReviews } = rule;
+        rulesets.set(rulesetId, {
+          rulesetId: String(rulesetId),
+          isRepositoryOwned: rulesetSourceType === "Repository",
+          requiresReviews:
+            requiresReviews ||
+            (rulesets.get(rulesetId)?.requiresReviews ?? false),
+        });
+      }
+      return [...rulesets.values()];
+    },
+
+    /**
+     * The branches `repo`'s own active rulesets name, for the rulesets that
+     * can hold up a merge: a branch's name, a wildcard pattern, or the default
+     * branch's name for a ruleset that covers it as such. One that the same
+     * ruleset leaves out by name isn't listed.
+     *
+     * Listing the branches a pattern matches takes a permission to read the
+     * repository's code, which the app doesn't ask for.
+     */
+    listRulesetBranches: async (ref: { repo: string }): Promise<string[]> => {
+      const { repo } = ref;
+      const token = await repoReadToken(repo);
+      const listed = await listAllPages((page) =>
+        listRulesets(token, org, repo, page, PAGE_SIZE)
+      );
+      const rulesets = await Promise.all(
+        listed
+          .filter(({ active }) => active)
+          .map(({ id }) => fetchRuleset(token, org, repo, String(id)))
+      );
+      const guarding = rulesets.filter(
+        (ruleset): ruleset is Ruleset =>
+          ruleset?.ruleTypes.some(canBlockMerge) ?? false
+      );
+      const repository = guarding.some(namesDefaultBranch)
+        ? await fetchRepository(token, org, repo)
+        : undefined;
+      return guarding
+        .flatMap((ruleset) => toCoveredRefs(ruleset, repository?.defaultBranch))
+        .filter((ref) => ref.startsWith(BRANCH_REF_PREFIX))
+        .map(toBranchName);
+    },
+
+    /**
+     * What one of `repo`'s own rulesets covers, or `null` when it's gone.
+     *
+     * A pattern that the ruleset leaves out isn't taken off the ones it
+     * covers, so this can name more than the ruleset covers.
+     */
+    fetchRulesetReach: async (ref: {
+      repo: string;
+      rulesetId: string;
+    }): Promise<RulesetReach | null> => {
+      const { repo, rulesetId } = ref;
+      const token = await repoReadToken(repo);
+      const ruleset = await fetchRuleset(token, org, repo, rulesetId);
+      if (!ruleset) return null;
+      const repository = namesDefaultBranch(ruleset)
+        ? await fetchRepository(token, org, repo)
+        : undefined;
+      const named = toCoveredRefs(ruleset, repository?.defaultBranch).map(
+        toBranchName
+      );
+      return {
+        name: ruleset.name,
+        branches: ruleset.includedRefs.includes(EVERY_BRANCH_REF)
+          ? [...named, "*"]
+          : named,
+      };
+    },
+
+    /** Who can bypass the ruleset, or `null` when it's gone. */
+    fetchRulesetBypass: async (ref: {
+      repo: string;
+      rulesetId: string;
+    }): Promise<RulesetBypass | null> => {
+      const { repo, rulesetId } = ref;
+      const ruleset = await fetchRuleset(
+        await repoWriteToken(repo),
+        org,
+        repo,
+        rulesetId
+      );
+      if (!ruleset) return null;
+      const { name, bypassActors } = ruleset;
+      if (!bypassActors) {
+        // Reading a list GitHub left out as an empty one would let a grant
+        // drop everyone on it, and a revoke report success.
+        throw new GitHubError({
+          method: "GET",
+          path: `/repos/${org}/${repo}/rulesets/${rulesetId}`,
+          status: 403,
+          githubMessages: [`GitHub didn't return who can bypass ${name}`],
+        });
+      }
+      return { name, actors: bypassActors };
+    },
+
+    /** Replaces the ruleset's bypass list with `actors`. A 422 is GitHub refusing the change. */
+    setRulesetBypass: async (
+      change: RulesetBypass & { repo: string; rulesetId: string }
+    ): Promise<void> => {
+      const { repo, rulesetId, name, actors } = change;
+      const token = await repoWriteToken(repo);
+      try {
+        await putRulesetBypassActors(token, org, repo, rulesetId, actors);
+      } catch (error) {
+        if (error instanceof GitHubError && error.status === 422) {
+          throw new RulesetChangeRefusedError(
+            { repo, rulesetName: name },
+            error.githubMessages
+          );
+        }
+        throw error;
+      }
+    },
 
     /**
      * The current login of the account with `githubUserId`, or `null` when

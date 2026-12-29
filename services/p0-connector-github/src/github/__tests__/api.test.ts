@@ -16,11 +16,15 @@ import {
   fetchOrgTeamById,
   fetchOrgTeamBySlug,
   fetchRepository,
+  fetchRuleset,
   fetchTeamMembershipState,
   githubGraphql,
+  listBranchRules,
   listOrgTeams,
+  listRulesets,
   patchBypassAllowances,
   putCollaborator,
+  putRulesetBypassActors,
   putTeamMembership,
 } from "../api.ts";
 
@@ -282,12 +286,17 @@ describe("account lookups", () => {
 });
 
 describe("fetchRepository", () => {
-  it("GETs a repository, returning its id and current name", async () => {
-    respond(200, { id: 1296269, name: "api", full_name: "acme/api" });
+  it("GETs a repository, returning its id, current name and default branch", async () => {
+    respond(200, {
+      id: 1296269,
+      name: "api",
+      full_name: "acme/api",
+      default_branch: "main",
+    });
 
     await expect(
       fetchRepository("ghs_token", "acme", "old-api")
-    ).resolves.toEqual({ id: 1296269, name: "api" });
+    ).resolves.toEqual({ id: 1296269, name: "api", defaultBranch: "main" });
     expect(mockedFetch).toHaveBeenCalledWith(
       "https://api.github.com/repos/acme/old-api",
       expect.objectContaining({ method: "GET" })
@@ -661,6 +670,208 @@ describe("patchBypassAllowances", () => {
       expect.objectContaining({
         method: "PATCH",
         body: JSON.stringify({ bypass_pull_request_allowances: allowances }),
+      })
+    );
+  });
+});
+
+describe("listBranchRules", () => {
+  const RULE = {
+    ruleset_id: 10000001,
+    ruleset_source: "acme/api",
+    ruleset_source_type: "Repository",
+  };
+
+  it("reads each rule and its ruleset, encoding a branch with a slash as one segment", async () => {
+    respond(200, [
+      { type: "deletion", ...RULE },
+      {
+        type: "required_status_checks",
+        parameters: { required_status_checks: [{ context: "test" }] },
+        ...RULE,
+        ruleset_source: "acme",
+        ruleset_source_type: "Organization",
+      },
+    ]);
+
+    await expect(
+      listBranchRules("ghs_token", "acme", "api", "release/2026.10", 2, 100)
+    ).resolves.toEqual([
+      {
+        type: "deletion",
+        requiresReviews: false,
+        rulesetId: 10000001,
+        rulesetSourceType: "Repository",
+      },
+      {
+        type: "required_status_checks",
+        requiresReviews: false,
+        rulesetId: 10000001,
+        rulesetSourceType: "Organization",
+      },
+    ]);
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/acme/api/rules/branches/release%2F2026.10?per_page=100&page=2",
+      expect.objectContaining({ method: "GET" })
+    );
+  });
+
+  it.each([
+    [{ required_approving_review_count: 1 }, true],
+    [{ required_approving_review_count: 0 }, false],
+    [
+      { required_approving_review_count: 0, require_code_owner_review: true },
+      true,
+    ],
+    [
+      { required_approving_review_count: 0, require_last_push_approval: true },
+      true,
+    ],
+    [
+      {
+        required_approving_review_count: 0,
+        required_reviewers: [{ minimum_approvals: 1 }],
+      },
+      true,
+    ],
+    [
+      {
+        required_approving_review_count: 0,
+        required_reviewers: [{ minimum_approvals: 0 }],
+      },
+      false,
+    ],
+    [undefined, false],
+  ])(
+    "reads whether a pull request rule with %j requires reviews",
+    async (parameters, requiresReviews) => {
+      respond(200, [{ type: "pull_request", parameters, ...RULE }]);
+
+      await expect(
+        listBranchRules("ghs_token", "acme", "api", "main", 1, 100)
+      ).resolves.toMatchObject([{ requiresReviews }]);
+    }
+  );
+});
+
+describe("listRulesets", () => {
+  it("lists the repository's own branch rulesets, and whether each is enforced", async () => {
+    respond(200, [
+      { id: 1, name: "main", enforcement: "active" },
+      { id: 2, name: "trial", enforcement: "evaluate" },
+      { id: 3, name: "old", enforcement: "disabled" },
+    ]);
+
+    await expect(
+      listRulesets("ghs_token", "acme", "api", 1, 100)
+    ).resolves.toEqual([
+      { id: 1, active: true },
+      { id: 2, active: false },
+      { id: 3, active: false },
+    ]);
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/acme/api/rulesets?includes_parents=false&targets=branch&per_page=100&page=1",
+      expect.objectContaining({ method: "GET" })
+    );
+  });
+});
+
+describe("fetchRuleset", () => {
+  const RULESET = {
+    id: 10000001,
+    name: "releases",
+    conditions: {
+      ref_name: {
+        include: ["refs/heads/release/*"],
+        exclude: ["refs/heads/release/old"],
+      },
+    },
+    rules: [{ type: "deletion" }, { type: "pull_request", parameters: {} }],
+  };
+
+  it("reads what the ruleset covers, its rules and its bypass list", async () => {
+    const actors = [
+      { actor_id: 7, actor_type: "User", bypass_mode: "always" },
+      { actor_id: null, actor_type: "DeployKey", bypass_mode: "always" },
+    ];
+    respond(200, { ...RULESET, bypass_actors: actors });
+
+    await expect(
+      fetchRuleset("ghs_token", "acme", "api", "10000001")
+    ).resolves.toEqual({
+      name: "releases",
+      includedRefs: ["refs/heads/release/*"],
+      excludedRefs: ["refs/heads/release/old"],
+      ruleTypes: ["deletion", "pull_request"],
+      bypassActors: actors,
+    });
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/acme/api/rulesets/10000001",
+      expect.objectContaining({ method: "GET" })
+    );
+  });
+
+  // Not an empty list, which writing back would clear.
+  it("reads a bypass list GitHub leaves out as undefined", async () => {
+    respond(200, RULESET);
+
+    await expect(
+      fetchRuleset("ghs_token", "acme", "api", "10000001")
+    ).resolves.toMatchObject({ bypassActors: undefined });
+  });
+
+  // Writing the list back mustn't change someone else's entry.
+  it("keeps a field of an entry that it doesn't know", async () => {
+    const actor = {
+      actor_id: 7,
+      actor_type: "NewKind",
+      bypass_mode: "always",
+      expires_at: "2027-01-01",
+    };
+    respond(200, { ...RULESET, bypass_actors: [actor] });
+
+    await expect(
+      fetchRuleset("ghs_token", "acme", "api", "10000001")
+    ).resolves.toMatchObject({ bypassActors: [actor] });
+  });
+
+  it("returns undefined on a 404", async () => {
+    respond(404, { message: "Not Found" });
+
+    await expect(
+      fetchRuleset("ghs_token", "acme", "api", "10000001")
+    ).resolves.toBeUndefined();
+  });
+
+  it("throws anything else", async () => {
+    respond(502, { message: "Bad Gateway" });
+
+    await expect(
+      fetchRuleset("ghs_token", "acme", "api", "10000001")
+    ).rejects.toBeInstanceOf(GitHubError);
+  });
+});
+
+describe("putRulesetBypassActors", () => {
+  it("sends the bypass list alone, so the ruleset's rules stay", async () => {
+    respond(200, {});
+    const actors = [
+      { actor_id: 7, actor_type: "User", bypass_mode: "pull_request" },
+    ];
+
+    await putRulesetBypassActors(
+      "ghs_token",
+      "acme",
+      "api",
+      "10000001",
+      actors
+    );
+
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/acme/api/rulesets/10000001",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ bypass_actors: actors }),
       })
     );
   });
